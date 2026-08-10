@@ -1,0 +1,4 @@
+interface:
+  display_name: "Synology Preview Generator"
+  short_description: "Generate Synology HEIC previews safely"
+  default_prompt: "Use $synology-generate-previews to generate missing Synology Photos previews through my connected Chrome browser."

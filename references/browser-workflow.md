@@ -1,0 +1,64 @@
+# Browser workflow and recovery
+
+## Preflight
+
+1. Read and follow the installed Browser skill.
+2. Select Chrome explicitly and read its complete browser documentation when required.
+3. Reuse the authenticated Synology Photos tab. Never expose its URL because it may contain a session token.
+4. Confirm with the user that Synology Image Assistant is installed in this Chrome profile.
+5. Warn that macOS lock or sleep can suspend visible rendering, browser control, or Image Assistant.
+
+## Folder navigation
+
+- Prefer the main folder grid for month selection: `[data-testid="folder-click-area"]`.
+- Use the breadcrumb year button to return from a month to its year.
+- Use `.synofoto-filetree-scroll`, press `End`, and select `.synofoto-filetree-folder-name` when switching years.
+- Do not click the photo-grid wrapper merely to focus it; that can open a media lightbox.
+- After opening a month, read its total from `[data-testid="folder-wall-footer"]` and create fresh state.
+
+## Scanning cadence
+
+- Call `runMicroBatch` with its defaults: three positions, 600-pixel moves, and 1.2-second settling.
+- The scanner waits in three-second increments for fully visible target previews, up to 30 seconds per position.
+- A pending timeout means pause and recheck. It does not prove that a file is broken.
+- Only Synology's explicit error/broken DOM state counts as broken.
+- Report checkpoints at least every 60 seconds. For large folders, report the current `seen/total` and broken count.
+
+## Recovery
+
+### End reached before folder total
+
+The virtual grid may be incomplete or pagination may have stalled.
+
+1. Wait for any loading indicator and rerun a micro-batch.
+2. If the scroll height and item count remain unchanged, refresh Chrome.
+3. Reopen the same month.
+4. Restart that month from the top with a new state object.
+5. Never carry media IDs between months.
+
+### Many tiles fail to render
+
+Refresh the Chrome tab and restart the current month. Do not continue with a suspiciously small rendered set merely because the scrollbar reached its temporary end.
+
+### Accidental lightbox
+
+Use `button.synofoto-lightbox-toolbar-left-button` to return. Restart the current month from the top because the click may have changed focus and scroll position.
+
+### Chrome disconnects
+
+Reconnect to the same explicit Chrome family. Obtain a fresh tab binding from the existing browser binding. Ask the user to reopen or sign in only when the authenticated tab is no longer available.
+
+### Screen-recording permission prompt
+
+Explain that macOS may request Screen Recording when browser control reconnects through coordinate-based computer interaction. DOM-only browser operations should be preferred. Do not request or change macOS permissions without the user's approval.
+
+## Completion criteria
+
+A month is complete only when:
+
+- `summary.done` is true;
+- `summary.seen` equals Synology's reported folder total;
+- no fully visible target tile remains pending;
+- broken targets were recognized from explicit Synology DOM state.
+
+Finalize the Chrome tab for handoff only after all browser work is finished.
