@@ -53,7 +53,8 @@ This uses the newest local scan's saved metadata and byte comparison results. It
 
 - A video index alone is informational. A unique content identifier shared by a photo and MOV protects both components. A pair already together with matching basenames in the mobile tree stays together.
 - A `reunite` proposal counts one MOV in Other. It requires a matching basename after copy suffix removal, a still in a unique matching month folder, compatible available dates and a free target. The proposed movie takes the still's exact basename.
-- Unmatched identifiers, duplicate components, possible sidecars and conflicts require review. Matching photo/video names are treated conservatively in the same directory, within a capture year or when dates are uncertain. Review reasons can overlap.
+- A reused camera number alone has no effect on photo/video matching. Content identifiers take priority. For photos and MOVs without identifiers, the scanner flags matching normalized names only when the recorded capture times are within five seconds. This is a review heuristic. Explicit offsets are compared when both are present, otherwise the scanner compares clock readings.
+- Unmatched identifiers, duplicate components, possible edit companions and conflicts require review. Sidecars stay protected. The scanner prefers nearby originals and skips ambiguous cross-folder links when the same name is reused. Review reasons can overlap.
 
 Offline estimates cannot see empty folders, skipped entries or changes since the scan. Recheck the mounted archive before acting on any proposal.
 

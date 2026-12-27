@@ -235,6 +235,67 @@ def capture_month(tags):
     return months.pop() if len(months) == 1 else None
 
 
+def capture_time(item):
+    # Prefer the original local capture time over container creation timestamps.
+    for field in ("DateTimeOriginal", "CreationDate", "CreateDate"):
+        for tag, value in item["tags"].items():
+            if tag.split(":")[-1] != field:
+                continue
+            if field == "CreateDate" and not tag.startswith(("QuickTime:", "ExifIFD:")):
+                continue
+            try:
+                stamp = dt.datetime.fromisoformat(str(value).replace(":", "-", 2).replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if stamp.year >= 1900 and len(str(value)) >= 19:
+                return stamp
+    return None
+
+
+def companion_stem(item):
+    stem = item["path"].stem
+    if item["ext"] in SIDECARS and Path(stem).suffix[1:].lower() in PHOTOS | VIDEOS:
+        stem = Path(stem).stem
+    return key(stem)
+
+
+def check_companions(group, identified):
+    if len(group) < 2:
+        return
+    media = [i for i in group if i["ext"] not in SIDECARS]
+    for sidecar in group:
+        if sidecar["ext"] not in SIDECARS:
+            continue
+        local = [i for i in media if i["path"].parent == sidecar["path"].parent]
+        candidates = local or media
+        exact = [i for i in candidates if companion_stem(i) == companion_stem(sidecar)]
+        candidates = exact or local
+        # An edit in another directory cannot identify which reused name it belongs to.
+        if not local and len(candidates) > 1:
+            if len(candidates) != 2 or candidates[0].get("partner") != candidates[1]["path"]:
+                continue
+        if candidates:
+            hold([sidecar, *candidates], "possible edit companion")
+
+    # Identifier matches and unresolved identifiers have already been handled.
+    # A reused camera number cannot override either decision.
+    remaining = [i for i in media if i["path"] not in identified]
+    if not any(i["ext"] == "mov" for i in remaining):
+        return
+    movies = [(i, capture_time(i)) for i in remaining if i["ext"] == "mov"]
+    photos = [(i, capture_time(i)) for i in remaining if i["ext"] in PHOTOS]
+    for photo, still_time in photos:
+        for movie, clip_time in movies:
+            if still_time is None or clip_time is None:
+                continue
+            if still_time.tzinfo and clip_time.tzinfo:
+                delta = still_time - clip_time
+            else:
+                delta = still_time.replace(tzinfo=None) - clip_time.replace(tzinfo=None)
+            if abs(delta.total_seconds()) <= 5:
+                hold([photo, movie], "matching name and capture time")
+
+
 class Classification:
     def __init__(self):
         self.items = []
@@ -251,10 +312,7 @@ class Classification:
             item["action"] = "keep"
             item["month"] = capture_month(item["tags"])
             item["clean"] = COPY.sub("", path.stem) + path.suffix
-            stem = path.stem
-            if item["ext"] in SIDECARS and Path(stem).suffix[1:].lower() in PHOTOS | VIDEOS:
-                stem = Path(stem).stem
-            names[key(COPY.sub("", stem))].append(item)
+            names[COPY.sub("", companion_stem(item))].append(item)
             if item.get("verified"):
                 duplicates[item["sha256"]].append(item)
             for tag, value in item["tags"].items():
@@ -266,6 +324,7 @@ class Classification:
             if item["ext"] in SIDECARS:
                 item["reasons"].append("preserve edit sidecar")
         matches, self.pairs = identify_pairs(self.items)
+        identified = {i["path"] for _, group in matches for i in group}
         pairs = []
         for kind, group in matches:
             if kind in {"same_root", "split_between_roots"}:
@@ -276,19 +335,7 @@ class Classification:
             else:
                 hold(group, "identifier " + kind)
         for group in names.values():
-            if any(i["ext"] in SIDECARS for i in group):
-                hold(group, "possible companions by filename")
-                continue
-            photos = [i for i in group if i["ext"] in PHOTOS]
-            movies = [i for i in group if i["ext"] in VIDEOS]
-            for photo in photos:
-                for movie in movies:
-                    if photo.get("partner") == movie["path"]:
-                        continue
-                    if (photo["path"].parent == movie["path"].parent or
-                            not photo["month"] or not movie["month"] or
-                            photo["month"][:4] == movie["month"][:4]):
-                        hold([photo, movie], "possible companions by filename")
+            check_companions(group, identified)
         for group in duplicates.values():
             def rank(item):
                 path = item["path"]

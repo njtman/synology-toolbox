@@ -181,6 +181,70 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual(result["files"][1]["destination"], str(self.month / "pair.mov"))
         self.assertNotIn("stale", str(result))
 
+    def test_reused_names_do_not_override_identifier_pair(self):
+        plan = scanner.Classification()
+        plan.months["2023/08"].add(self.month)
+        def add(folder, name, tags):
+            item = dict(path=folder / name, root=int(folder == self.other),
+                        tags=tags, reasons=[], ext=Path(name).suffix[1:].lower())
+            plan.items.append(item)
+            return item
+
+        still = add(self.month, "IMG_1000 (2).HEIC", {
+            "Apple:ContentIdentifier": "pair",
+            "ExifIFD:DateTimeOriginal": "2023:08:01 07:15:00"})
+        movie = add(self.other, "IMG_1000 (2).mov", {
+            "Keys:ContentIdentifier": "pair",
+            "Keys:CreationDate": "2023:08:01 07:15:00-04:00",
+            "QuickTime:CreateDate": "2023:08:01 11:15:00"})
+        old = add(self.mobile / "2018/05", "IMG_1000 (1).jpg", {})
+        other = add(self.mobile / "2023/09", "IMG_1000.HEIC",
+                    {"ExifIFD:DateTimeOriginal": "2023:09:05 07:15:00"})
+        plan.propose()
+        self.assertIsNone(movie["month"])
+        self.assertEqual(movie["action"], "reunite")
+        self.assertEqual(movie["destination"], still["path"].with_suffix(".mov"))
+        self.assertEqual(old["action"], "rename")
+        self.assertEqual(other["action"], "keep")
+        self.assertNotIn("related", movie)
+
+    def test_filename_requires_independent_timing_evidence(self):
+        for timestamp, held in [(None, False), ("2023:08:10 10:03:00", False),
+                                ("2023:08:10 10:00:05", True),
+                                ("2023:08:10 14:00:01+00:00", True)]:
+            with self.subTest(timestamp=timestamp):
+                plan = scanner.Classification()
+                photo = dict(path=self.month / "photo.jpg", root=0, ext="jpg", reasons=[],
+                             tags={"ExifIFD:DateTimeOriginal": "2023:08:10 10:00:00-04:00"})
+                movie = dict(path=self.month / "photo.mov", root=0, ext="mov", reasons=[],
+                             tags={"Keys:CreationDate": timestamp} if timestamp else {})
+                plan.items = [photo, movie]
+                plan.propose()
+                self.assertEqual(photo["action"], "review" if held else "keep")
+                self.assertEqual(movie["action"], photo["action"])
+
+    def test_copied_movie_keeps_group_protected(self):
+        plan = scanner.Classification()
+        for root, path in [(0, self.month / "a.heic"), (1, self.other / "a.mov"),
+                           (0, self.month / "a.mov")]:
+            item = dict(path=path, root=root, ext=path.suffix[1:], reasons=[],
+                        tags={"Keys:ContentIdentifier": "same"})
+            if item["ext"] == "mov":
+                item.update(verified=True, sha256="matching")
+            plan.items.append(item)
+        plan.propose()
+        self.assertTrue(all(i["action"] == "review" for i in plan.items))
+        self.assertTrue(all("identifier ambiguous" in i["reasons"] for i in plan.items))
+
+    def test_sidecar_does_not_link_unrelated_years(self):
+        plan = scanner.Classification()
+        for folder, ext in [(self.month, "aae"), (self.month, "jpg"),
+                            (self.mobile / "2019/02", "jpg")]:
+            plan.items.append(dict(path=folder / ("photo." + ext), root=0,
+                                   ext=ext, tags={}, reasons=[]))
+        plan.propose()
+        self.assertEqual([i["action"] for i in plan.items], ["review", "review", "keep"])
+
     def test_pair_holds(self):
         for risk in ("duplicate", "sidecar", "conflicting date", "occupied", "ambiguous"):
             with self.subTest(risk=risk):

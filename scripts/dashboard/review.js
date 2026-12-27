@@ -34,6 +34,8 @@ const guidance = {
   "destination conflict": "The proposed path is occupied or claimed by another proposal. Search its filename and compare both files. Keep both until you can verify which one belongs there.",
   "review duplicate group": "Compare the verified copies below. Prefer the copy with its original companions and the correct capture folder. Defer the entire group if the best copy is unclear.",
   "possible companions by filename": "A matching filename could be reused. Compare the capture dates and related files below. Keep possible stills, movies and edits together until you can verify the relationship.",
+  "matching name and capture time": "This photo and MOV have the same base name and capture times within five seconds. Check for motion in the original photo. Defer both if you cannot verify the pairing.",
+  "possible edit companion": "A sidecar may contain edits for this file. Keep the edit with its original and defer changes if their relationship is unclear.",
   "protected companion group": "A linked file has another hold. Inspect its review reasons before considering a change to either component.",
   "partner requires review": "Open the linked partner and check its destination conflict. Keep both files together.",
   "preserve edit sidecar": "This file may contain editing instructions. Preserve it with the original. You can defer it without interpreting its contents.",
