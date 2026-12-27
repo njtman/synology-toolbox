@@ -73,6 +73,16 @@ Under **Review**, choose a reason to see what to check. Open a row to defer one 
 
 The dashboard saves only row numbers under a snapshot-specific key in this browser’s local storage. Keep using the same report and browser. A different snapshot or clearing browser data resets the queue. When storage is unavailable, the dashboard indicates that decisions last only for the current tab.
 
+### Rehearse approval and rollback on a Mac
+
+```sh
+python3 scripts/photo_rehearsal.py
+```
+
+This demonstration creates two sample operations in a temporary local directory. It accepts no archive paths or reports. Review the printed paths and enter the exact phrase shown to approve the batch. Press Enter to cancel. A second, separate prompt offers to reverse both moves.
+
+The demonstration verifies a retained copy before moving a duplicate into quarantine. It journals intent before each exclusive move and verifies the resulting file. The temporary files and example journal expire on exit. Recovery tests simulate interruptions inside the rehearsal. Mounted-share support, persistent recovery across restarts and live approval are tracked in [issue #10](https://github.com/njtman/synology-toolbox/issues/10).
+
 ## Run the preview skill
 
 1. Open this repository in Codex and ask it to use the linked `SKILL.md`.

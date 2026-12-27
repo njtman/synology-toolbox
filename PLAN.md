@@ -24,6 +24,14 @@ The owner runs the scanner. Produce a private report with proposed actions, curr
 
 ## 3. Prepare a separately approved pilot
 
+The [local rehearsal](scripts/photo_rehearsal.py) models the approval and recovery sequence with generated files. A production batch needs these additional checks before the [mounted-share pilot](https://github.com/njtman/synology-toolbox/issues/10).
+
+1. Build a fresh manifest for one operation type. Bind the share identity, allowed roots, relative paths, file signatures, content checks, retained copies and related files to the exact batch. Exclude all unresolved items. Begin with at most ten independent renames.
+2. Take a single-writer lock and verify every operation before prompting. Require separate confirmation for each direction and each batch. Revalidate the manifest after approval and the relevant files immediately before each move.
+3. Keep quarantine outside the indexed tree on the same share. Verify same-volume exclusive moves on disposable data. Stop if the server cannot guarantee no replacement. A copy-and-remove fallback would introduce a separate destructive operation.
+4. Persist the manifest, approval and ordered journal on the Mac, outside temporary storage. Flush intent before each move and verified completion afterward. After interruption, reopen the journal and check both paths against the saved identity and bytes. Stop if both paths exist, neither exists or content differs. Present the reconciled remainder for fresh approval.
+5. For rollback, list verified moves in reverse order. Check that each original location is free, the current copy matches and the share is unchanged. Require approval for this exact reverse batch. Verify every restored file and journal the result.
+
 - [ ] Establish a recovery copy or snapshot and test restoring sample files. Quarantine on the same NAS cannot protect against NAS loss.
 - [ ] Choose a quarantine directory on the same share outside the indexed photo tree. Preserve original relative paths by batch and source root. Pause iPhone uploads and other writers.
 - [ ] Develop and test a separate apply command on synthetic data. Require explicit confirmation of the exact reviewed batch. Reject incomplete scans, stale inputs and unexpected destinations. Recheck duplicate bytes against the retained copy. Require moves that cannot overwrite an existing file. Provide no deletion command.
