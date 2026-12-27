@@ -4,7 +4,68 @@ A collection of community utilities and agent skills for Synology NAS and DSM.
 
 ## Available tools
 
+- [Photo archive scanner](scripts/photo_scan.py) inventories two sibling folders on a mounted Mac network share and reports possible cleanup actions. It opens archive files for reading only.
 - [Synology Photos Preview Generator](skills/codex/synology-generate-previews/SKILL.md) is a Codex skill that browses an existing photo library in Chrome so Synology Image Assistant can generate missing previews. It checks folder coverage and reports preview failures while leaving originals intact.
+
+## Scan a photo archive on macOS
+
+Use Python 3.9 or newer and ExifTool on your PATH (`brew install exiftool` if needed). Mount the SMB or NFS share in Finder under `/Volumes`. Run this from the repository root, substituting the actual folders for the two examples. You can drag each folder from Finder into Terminal after its option.
+
+```sh
+python3 scripts/photo_scan.py \
+  --mobile "/Volumes/Example/Photos/Mobile Backup" \
+  --other "/Volumes/Example/Photos/Other"
+```
+
+The scanner reads visible supported images, videos and AAE/XMP sidecars recursively. It skips links, hidden entries and Synology system folders. It reads metadata in batches and compares duplicate candidates over the network. Large videos may take time. Press Ctrl-C to interrupt and rerun the same command to resume. The scanner repeats inventory and byte comparisons, reusing cached metadata and hashes for matching share and file signatures.
+
+Each run prints aggregate results and its report directory under `~/Library/Application Support/SynologyPhotoScan/`. Keep the SQLite cache and `private.json` local. They contain sensitive paths and metadata. Only `summary.json` is designed for sharing.
+
+- Exit 0 means the scan completed for supported files. Check the skipped counts and review exceptions.
+- Exit 1 means incomplete results. Inspect the private report's errors and rescan before considering any proposals. Exit 2 means the scan stopped, and 130 means it was interrupted.
+- All actions are proposals. A quarantine entry identifies the retained copy. Possible companions and ambiguous duplicates stay under review. Move suggestions require one existing matching year/month folder, such as `2023/08` or `2023/August`. Missing dates and conflicting destinations require review.
+
+Run synthetic tests with `python3 -B -m unittest discover -s scripts -v`. The tests use temporary folders and simulate the share check.
+
+### Check the folder layout offline
+
+Pass the original mobile root, including any spaces in its name. The scanner recognizes both `YYYY/MM` and `iPhone/YYYY/MM` under that root. If both match the same month, it flags the ambiguity.
+
+```sh
+python3 scripts/photo_scan.py --mobile "/Volumes/Example/Photos/MobileBackup" --check-layout
+```
+
+This reads the latest local private report. It counts matching folders for media in Other before duplicate, companion and collision checks. Empty folders and folders without inventoried files are invisible in this mode. A fresh scan verifies current destinations.
+
+### Check Live Photo matches offline
+
+Run `python3 scripts/photo_scan.py --check-pairs` to summarize the latest local private report. Each shared content identifier with exactly one still and one MOV counts as a candidate pair. The output distinguishes pairs split across roots, pairs within one root, single files and ambiguous groups. Video index counts are reported separately. This diagnostic prints counts only and leaves the scan report intact.
+
+### Reclassify the last scan offline
+
+```sh
+python3 scripts/photo_scan.py --reclassify
+```
+
+This uses the newest local scan's saved metadata and byte comparison results. It requires a complete inventory. The command infers sibling folders from recorded paths. If only one root had files, supply the original absolute `--mobile` path. Each run writes new reports under the source scan's `offline-*` directory. Only the summary is intended for sharing.
+
+- A video index alone is informational. A unique content identifier shared by a photo and MOV protects both components. A pair already together with matching basenames in the mobile tree stays together.
+- A `reunite` proposal counts one MOV in Other. It requires a matching basename after copy suffix removal, a still in a unique matching month folder, compatible available dates and a free target. The proposed movie takes the still's exact basename.
+- Unmatched identifiers, duplicate components, possible sidecars and conflicts require review. Matching photo/video names are treated conservatively in the same directory, within a capture year or when dates are uncertain. Review reasons can overlap.
+
+Offline estimates cannot see empty folders, skipped entries or changes since the scan. Recheck the mounted archive before acting on any proposal.
+
+### Review proposals in your browser
+
+```sh
+python3 scripts/photo_scan.py --dashboard
+```
+
+On macOS this opens a self-contained, read-only `review.html` in your default browser. The command uses the latest scan and its most recent reclassification, if newer. It works with the share disconnected. It requires a completed report. The HTML contains private paths and dates. Keep it local alongside the source report. Running the command again replaces the generated HTML for that snapshot.
+
+Select an action at the top to filter the file list. Select **Rename** to see the most common suffixes, or **Review** and a reason to investigate uncertain dates. The top totals and dropdown counts describe the full archive. Charts and result counts reflect the current filters. Click a chart bar to filter, or select **Reset filters** to start over.
+
+Open a row to compare paths, inspect recorded dates, and follow links to related files. **Duplicates** counts files in verified groups, including retained copies. **Live Photos** counts individual candidate files, including unresolved identifiers. **Reunite** counts proposed movie moves. Press Escape to close the details panel.
 
 ## Run the preview skill
 
