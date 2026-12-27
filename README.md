@@ -19,6 +19,8 @@ python3 scripts/photo_scan.py \
 
 The scanner reads visible supported images, videos and AAE/XMP sidecars recursively. It skips links, hidden entries and Synology system folders. It reads metadata in batches and compares duplicate candidates over the network. Large videos may take time. Press Ctrl-C to interrupt and rerun the same command to resume. The scanner repeats inventory and byte comparisons, reusing cached metadata and hashes for matching share and file signatures.
 
+Inventory progress goes to stderr at startup, every five seconds and when the directory walk ends. A waiting message means the folder and file counts have stayed the same since the previous update.
+
 Each run prints aggregate results and its report directory under `~/Library/Application Support/SynologyPhotoScan/`. Keep the SQLite cache and `private.json` local. They contain sensitive paths and metadata. Only `summary.json` is designed for sharing.
 
 - Exit 0 means the scan completed for supported files. Check the skipped counts and review exceptions.
@@ -66,6 +68,10 @@ On macOS this opens a self-contained, read-only `review.html` in your default br
 Select an action at the top to filter the file list. Select **Rename** to see the most common suffixes, or **Review** and a reason to investigate uncertain dates. The top totals and dropdown counts describe the full archive. Charts and result counts reflect the current filters. Click a chart bar to filter, or select **Reset filters** to start over.
 
 Open a row to compare paths, inspect recorded dates, and follow links to related files. **Duplicates** counts files in verified groups, including retained copies. **Live Photos** counts individual candidate files, including unresolved identifiers. **Reunite** counts proposed movie moves. Press Escape to close the details panel.
+
+Under **Review**, choose a reason to see what to check. Open a row to defer one file, or use **Defer** above the charts to confirm a filtered set across all pages. Switch from **Pending** to **Deferred** to return items to the queue. Deferral leaves the archive and source report intact. All files still includes deferred items.
+
+The dashboard saves only row numbers under a snapshot-specific key in this browser’s local storage. Keep using the same report and browser. A different snapshot or clearing browser data resets the queue. When storage is unavailable, the dashboard indicates that decisions last only for the current tab.
 
 ## Run the preview skill
 

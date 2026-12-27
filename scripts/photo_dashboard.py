@@ -1,5 +1,6 @@
 """Render a private scan snapshot as a single self-contained HTML file."""
 import datetime as dt
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -46,11 +47,12 @@ def render_dashboard(report, data):
     payload["timestamp"] = dt.datetime.fromtimestamp(report.stat().st_mtime).isoformat()
     # Paths may contain HTML, including a literal closing script tag.
     encoded = json.dumps(payload, separators=(",", ":")).replace("<", r"\u003c")
+    fingerprint = hashlib.sha256(encoded.encode()).hexdigest()
     assets = Path(__file__).with_name("dashboard")
     html = (assets / "index.html").read_text(encoding="utf-8")
     html = html.replace("/*STYLES*/", (assets / "style.css").read_text(encoding="utf-8"))
     html = html.replace("/*SCRIPT*/", (assets / "review.js").read_text(encoding="utf-8"))
-    html = html.replace("<!--DATA-->", encoded)
+    html = html.replace("<!--DATA-->", encoded).replace("<!--SNAPSHOT-->", fingerprint)
     output = report.with_name("review.html")
     with tempfile.TemporaryDirectory(dir=report.parent) as directory:
         temp = Path(directory) / output.name

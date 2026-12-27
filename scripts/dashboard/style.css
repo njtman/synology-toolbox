@@ -51,6 +51,13 @@ select { max-width:240px }
 select.active { color:var(--blue); border-color:#7298dd }
 #clear,#back,.link { color:var(--blue); font-weight:550; font-size:13px }
 #clear { margin-left:auto }
+#queue { margin-top:16px; border-left:4px solid #da8c19 }
+.queueControls { display:flex; align-items:center; flex-wrap:wrap; gap:12px }
+.decision { background:#234ea8; color:white; font-size:13px; padding:9px 14px; border-radius:7px }
+.decision:disabled { background:#607086; opacity:1 }
+#guidance { margin:12px 0 0; max-width:90ch }
+#details .decision { display:block; margin-top:14px }
+.advice { margin:5px 0 14px; padding-left:12px; border-left:3px solid #da8c19 }
 .charts { display:grid; grid-template-columns:1.55fr 1fr; gap:16px; margin-top:16px }
 h2 { font-size:15px; letter-spacing:-.25px }
 #years { height:120px; display:flex; overflow-x:auto; gap:4px; margin-top:8px }

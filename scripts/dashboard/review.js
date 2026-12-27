@@ -17,12 +17,81 @@ const groups = new Map();
 const keepers = new Set();
 const totals = new Map();
 const pageSize = 50;
+const storageKey = "photo-review:<!--SNAPSHOT-->";
+let deferred = new Set();
+let persistent = false;
 let action = "";
 let view = "all";
 let matches = [];
 let page = 0;
 let sort = "";
 let direction = 1;
+
+const guidance = {
+  "missing or uncertain capture month": "Check the recorded dates against the original on your phone. If you cannot confirm the month, defer the file. A copy date may reflect the backup.",
+  "missing year/month folder": "Confirm the capture date and look for an existing month folder in the mobile library. Defer if the folder is absent or empty in the saved inventory.",
+  "ambiguous year/month folder": "Multiple folders match this month. Check which device and folder should receive this file before choosing a destination.",
+  "destination conflict": "The proposed path is occupied or claimed by another proposal. Search its filename and compare both files. Keep both until you can verify which one belongs there.",
+  "review duplicate group": "Compare the verified copies below. Prefer the copy with its original companions and the correct capture folder. Defer the entire group if the best copy is unclear.",
+  "possible companions by filename": "A matching filename could be reused. Compare the capture dates and related files below. Keep possible stills, movies and edits together until you can verify the relationship.",
+  "protected companion group": "A linked file has another hold. Inspect its review reasons before considering a change to either component.",
+  "partner requires review": "Open the linked partner and check its destination conflict. Keep both files together.",
+  "preserve edit sidecar": "This file may contain editing instructions. Preserve it with the original. You can defer it without interpreting its contents.",
+  "identifier photo_only": "The report found a still without its matching movie. Check the original Live Photo on your phone if available. Keep the still even if no movie is found.",
+  "identifier mov_only": "The report found a movie without its matching still. Look for its original Live Photo before treating it as standalone video.",
+  "identifier ambiguous": "The identifier does not establish one unique still and movie pair. Compare the related files and keep all components together.",
+  "conflicting pair dates": "The still and movie indicate different months. Check capture time and timezone near the month boundary before selecting a folder.",
+  "check pair location or basename": "Compare the linked still and movie paths. The name or location prevents a confident reunion. Defer both if uncertain.",
+  "media group identifier": "This file may belong to a media group. Check for related originals before renaming or relocating it.",
+  "unpaired still image time": "This movie may be part of a Live Photo. Look for the corresponding still before moving it."
+};
+
+function advice(reason) {
+  return guidance[reason] || "Check the recorded dates and related files. Defer this item if you cannot confirm a safe change.";
+}
+
+function loadDecisions() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(storageKey) || "[]");
+    deferred = new Set(saved.filter(i => Number.isInteger(i) && files[i]?.action === "review"));
+    persistent = true;
+  } catch {
+    persistent = false;
+  }
+}
+
+function decide(items, defer) {
+  for (const file of items) {
+    if (file.action !== "review") continue;
+    if (defer) deferred.add(file.index);
+    else deferred.delete(file.index);
+  }
+  if (persistent) {
+    try {
+      localStorage.setItem(storageKey, JSON.stringify([...deferred]));
+    } catch {
+      persistent = false;
+    }
+  }
+  refresh();
+}
+
+function storageMessage() {
+  return persistent ? "Decisions stay in this browser for this report." : "Session only. Closing this tab loses decisions.";
+}
+
+function updateQueue() {
+  const pending = (totals.get("review")?.count || 0) - deferred.size;
+  const scope = byId("scope");
+  scope.options[0].text = "Pending · " + number(pending);
+  scope.options[1].text = "Deferred · " + number(deferred.size);
+  const label = scope.value === "pending" ? "Defer" : "Return to pending";
+  byId("bulk").textContent = label + " (" + number(matches.length) + " matching)";
+  byId("bulk").disabled = matches.length === 0;
+  byId("storage").textContent = storageMessage();
+  byId("guidance").textContent = byId("reason").value ? advice(byId("reason").value) :
+    "Choose a review reason for guidance, or open a file to inspect the evidence. Deferring keeps a file on hold and hides it from Pending.";
+}
 
 function add(parent, tag, text, className) {
   const node = document.createElement(tag);
@@ -62,7 +131,8 @@ function suffixOf(name) {
 }
 
 let totalSize = 0;
-for (const file of files) {
+for (const [index, file] of files.entries()) {
+  file.index = index;
   pathIndex.set(file.path, file);
   totalSize += file.size;
   file.name = filename(file.path);
@@ -142,8 +212,22 @@ for (const field of filters) {
   for (const value of [...counts.keys()].sort(collator.compare)) {
     select.add(new Option(display(field, value) + " · " + number(counts.get(value)), value));
   }
-  select.onchange = refresh;
+  select.onchange = () => {
+    if (field === "reason" && select.value) action = "review";
+    refresh();
+  };
 }
+
+byId("scope").onchange = refresh;
+byId("bulk").onclick = () => {
+  clearTimeout(searchTimer);
+  refresh();
+  const defer = byId("scope").value === "pending";
+  const message = defer ? "Defer all matching review items" : "Return all matching items to pending";
+  if (matches.length && confirm(message + " across all pages (" + number(matches.length) + " files)?")) {
+    decide(matches, defer);
+  }
+};
 
 function chartButton(parent, field, value, count) {
   const button = add(parent, "button");
@@ -190,12 +274,16 @@ function compareRows(a, b) {
 }
 
 function refresh() {
+  const reviewing = action === "review";
+  byId("queue").hidden = !reviewing;
+  if (!reviewing) byId("reason").value = "";
   const query = byId("search").value.trim().normalize().toLowerCase();
   const active = filters.filter(field => byId(field).value).map(field => [field, byId(field).value]);
   for (const field of filters) byId(field).classList.toggle("active", Boolean(byId(field).value));
   for (const button of byId("views").children) button.setAttribute("aria-pressed", button.dataset.view === view);
   for (const button of byId("actions").children) button.setAttribute("aria-pressed", button.className === action);
   matches = files.filter(file => (!action || file.action === action) && views[view][1](file)
+    && (!reviewing || deferred.has(file.index) === (byId("scope").value === "deferred"))
     && (!query || file.search.includes(query))
     && active.every(([field, value]) => field === "reason"
       ? file.reasons.includes(value) : String(file[field]) === value));
@@ -203,6 +291,7 @@ function refresh() {
   let text = number(matches.length) + " files · " + bytes(matches.reduce((sum,f) => sum + f.size, 0));
   if (view === "duplicates") text += " · " + number(new Set(matches.map(f => f.group)).size) + " groups";
   byId("result").textContent = text;
+  if (reviewing) updateQueue();
   charts();
   page = 0;
   renderPage();
@@ -239,7 +328,7 @@ function renderPage() {
     add(current, "button", file.name).title = file.path;
     const extra = file.group ? "Group " + file.group + " · " + roots[file.root] : file.path.slice(0,file.path.lastIndexOf("/"));
     add(current, "small", extra);
-    add(add(row, "td"), "span", labels[file.action], "badge " + file.action);
+    add(add(row, "td"), "span", deferred.has(file.index) ? "Deferred" : labels[file.action], "badge " + file.action);
     const proposal = add(row, "td");
     if (file.action === "review") {
       add(proposal, "span", file.reasons[0] || "Manual review");
@@ -280,7 +369,20 @@ function inspect(file) {
     else add(details, "button", text, "link").onclick = () => inspect(other);
   }
   section("Current path", file.path);
-  if (file.reasons.length) section("Review reasons", file.reasons.join("\n"));
+  if (file.action === "review") {
+    const held = deferred.has(file.index);
+    const button = add(details, "button", held ? "Return to pending" : "Defer this file", "decision");
+    add(details, "small", storageMessage());
+    button.onclick = () => {
+      decide([file], !held);
+      historyStack.pop();
+      inspect(file);
+    };
+    for (const reason of file.reasons) {
+      add(details, "h3", reason);
+      add(details, "p", advice(reason), "advice");
+    }
+  }
   if (file.destination) section(file.action === "review" ? "Blocked destination" : "Proposed path", file.destination);
   if (file.retained) section("Quarantine proposal", "The quarantine folder will be chosen before any moves.");
   if (file.group) {
@@ -339,8 +441,10 @@ byId("search").oninput = () => {
 byId("clear").onclick = () => {
   for (const field of [...filters, "search"]) byId(field).value = "";
   action = "";
+  byId("scope").value = "pending";
   view = "all";
   sort = "";
   refresh();
 };
+loadDecisions();
 refresh();
