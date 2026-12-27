@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 
@@ -383,11 +384,41 @@ class Classification:
 
 
 
+@contextmanager
+def inventory_progress(scan, interval=5):
+    started = time.monotonic()
+    stopped = threading.Event()
+
+    def report(status):
+        elapsed = int(time.monotonic() - started)
+        print(f"Inventory {status} · {elapsed}s · {scan.directories:,} folders checked"
+              f" · {len(scan.items):,} files found · {len(scan.errors):,} errors",
+              file=sys.stderr, flush=True)
+
+    def heartbeat():
+        previous = (0, 0)
+        while not stopped.wait(interval):
+            current = (scan.directories, len(scan.items))
+            report("waiting for folder listing" if current == previous else "in progress")
+            previous = current
+
+    report("starting")
+    worker = threading.Thread(target=heartbeat, daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        stopped.set()
+        worker.join()
+    report("incomplete" if scan.errors else "complete")
+
+
 class Scan(Classification):
     def __init__(self, roots, db):
         super().__init__()
         self.roots = roots
         self.share = check_share(roots)
+        self.directories = 0
         self.db = db
         db.execute("CREATE TABLE IF NOT EXISTS cache (path TEXT PRIMARY KEY, sig TEXT, data TEXT)")
 
@@ -405,6 +436,7 @@ class Scan(Classification):
                 except OSError as exc:
                     self.errors.append([str(folder), str(exc)])
                     continue
+                self.directories += 1
                 for path, info in entries:
                     self.occupied.add(key(path))
                     if info is None:
@@ -597,8 +629,9 @@ def run(roots, state):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with closing(sqlite3.connect(state / "cache.sqlite")) as db:
             scan = Scan(roots, db)
-            scan.inventory()
-            print(f"Found {len(scan.items)} files. Checking metadata and duplicates.", file=sys.stderr)
+            with inventory_progress(scan):
+                scan.inventory()
+            print("Checking metadata and duplicates.", file=sys.stderr, flush=True)
             scan.inspect()
             scan.propose()
             output = Path(tempfile.mkdtemp(prefix=dt.datetime.now().strftime("%Y%m%d-%H%M%S-"),

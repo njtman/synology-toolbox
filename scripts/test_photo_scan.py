@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sqlite3
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -34,6 +35,38 @@ class ScannerTests(unittest.TestCase):
     def test_missing_mount(self):
         with self.assertRaises(ValueError):
             scanner.check_share(self.roots)
+
+    def test_inventory_heartbeat_and_cancellation(self):
+        started = threading.Event()
+        waiting = threading.Event()
+
+        class ProgressLog(io.StringIO):
+            def write(self, line):
+                if "in progress" in line:
+                    started.set()
+                if "waiting" in line and started.is_set():
+                    waiting.set()
+                return super().write(line)
+
+        (self.month / "sensitive.jpg").write_bytes(b"synthetic")
+        with patch.object(scanner, "check_share", return_value=self.share), \
+                contextlib.closing(sqlite3.connect(":memory:")) as db, \
+                contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(ProgressLog()) as log:
+            scan = scanner.Scan(self.roots, db)
+            with scanner.inventory_progress(scan, interval=0.01):
+                self.assertIn("starting", log.getvalue())
+                scan.inventory()
+                self.assertTrue(waiting.wait(2))
+            self.assertEqual(out.getvalue(), "")
+            self.assertNotIn("sensitive", log.getvalue())
+            self.assertIn("complete", log.getvalue())
+            self.assertEqual(len(scan.items), 1)
+            log.truncate(0)
+            with self.assertRaises(KeyboardInterrupt):
+                with scanner.inventory_progress(scan):
+                    raise KeyboardInterrupt
+            self.assertNotIn("complete", log.getvalue())
 
     def test_real_metadata_and_resume(self):
         gif = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==")
