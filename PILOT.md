@@ -18,6 +18,16 @@ python3 scripts/photo_pilot.py probe --mobile "$mobile" --other "$other"
 
 Check the displayed test directory before typing PROBE. This creates a unique directory at the share root, outside the photo tree. It leaves two tiny random files there. It tests a collision against a disposable occupied target, an exclusive rename and its reversal. It checks identity and contents. Unsupported operations, changed identifiers, or an unexpected replacement stop the pilot. Never substitute an ordinary rename. A successful probe tests this mount under these conditions. It cannot guarantee server behavior under concurrent access or a network fault.
 
+### If the disposable probe fails
+
+Stop before scanning or preparing a pilot. For an existing test directory, use the exact path printed by the failed probe.
+
+```sh
+python3 scripts/photo_pilot.py diagnose "/Volumes/Example/SynologyPilotTest-0123456789abcdef"
+```
+
+This read-only command checks the volume's exclusive rename capability and the presence of the three expected test names. It does not read file contents, open the journal or create another folder. An unsupported result blocks this route. An unknown flag means macOS did not provide a definitive answer. Even a supported flag requires a successful disposable probe. A failed probe alone requires no archive rollback.
+
 ## 3. Scan and prepare
 
 ```sh

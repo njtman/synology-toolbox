@@ -1,5 +1,6 @@
 """Disposable local files only. No access to the owner's scan state or network."""
 import contextlib
+import errno
 import io
 import json
 from pathlib import Path
@@ -57,6 +58,41 @@ class PilotTests(unittest.TestCase):
         pilot.probe(folder, self.device)
         self.assertEqual(set(p.name for p in folder.iterdir()), {"source", "occupied"})
         self.assertNotEqual((folder / "source").read_bytes(), (folder / "occupied").read_bytes())
+
+    def test_unsupported_exclusive_rename_reports_stage_without_fallback(self):
+        folder = self.state / "scratch"
+        folder.mkdir()
+        with patch.object(pilot, "exclusive", side_effect=OSError(errno.ENOTSUP, "Unsupported")) as call:
+            with self.assertRaisesRegex(OSError, "source -> occupied"):
+                pilot.probe(folder, self.device)
+        call.assert_called_once()
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["occupied", "source"])
+
+    def test_capability_masks(self):
+        self.assertIn(pilot.rename_support(self.state), ("supported", "unsupported", "unknown"))
+        for valid, value, expected in [(0, 0x80000, "unknown"), (0x80000, 0, "unsupported"),
+                                       (0x80000, 0x80000, "supported")]:
+            def fake(path, attrs, result, size, opts):
+                result[0], result[2], result[6] = size, value, valid
+                return 0
+            with patch.object(pilot.ctypes, "CDLL") as lib:
+                lib.return_value.getattrlist.side_effect = fake
+                self.assertEqual(pilot.rename_support(self.state), expected)
+
+    def test_diagnose_only_reads_named_entries(self):
+        folder = self.state / "SynologyPilotTest-0123456789abcdef"
+        folder.mkdir()
+        (folder / "source").write_bytes(b"unchanged")
+        (folder / "private").touch()
+        with patch.object(pilot, "Path", side_effect=lambda s: self.state.parent if s == "/Volumes" else Path(s)), \
+                patch.object(Path, "is_mount", return_value=True), \
+                patch.object(pilot, "exclusive", side_effect=AssertionError):
+            result = pilot.diagnose_probe(folder)
+            with self.assertRaises(ValueError):
+                pilot.diagnose_probe(self.state / "Photos")
+        self.assertEqual(result["files"], dict(source=True, occupied=False, renamed=False))
+        self.assertNotIn("private", json.dumps(result))
+        self.assertEqual((folder / "source").read_bytes(), b"unchanged")
 
     def test_approval_lock_and_rollback_after_reopen(self):
         with pilot.locked(self.state) as db:

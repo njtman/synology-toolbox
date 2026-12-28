@@ -3,6 +3,7 @@ import argparse
 from collections import Counter
 from contextlib import closing, contextmanager, ExitStack
 import ctypes
+import errno
 import fcntl
 import hashlib
 import json
@@ -12,6 +13,7 @@ import re
 import secrets
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -67,16 +69,73 @@ def file_info(fd, name, device):
         return list(sig), digest.hexdigest()
 
 
+def rename_support(volume):
+    # Darwin sys/attr.h: attrlist with ATTR_VOL_INFO | ATTR_VOL_CAPABILITIES.
+    # Output is a byte count, four capability words and four validity masks.
+    attrs = ctypes.create_string_buffer(struct.pack("=HH5I", 5, 0, 0, 0x80020000, 0, 0, 0))
+    result = (ctypes.c_uint32 * 9)()
+    getattrs = ctypes.CDLL(None, use_errno=True).getattrlist
+    getattrs.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p,
+                         ctypes.c_size_t, ctypes.c_ulong]
+    getattrs.restype = ctypes.c_int
+    if getattrs(os.fsencode(volume), attrs, result, ctypes.sizeof(result), 0):
+        code = ctypes.get_errno()
+        if code in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL):
+            return "unknown"
+        raise OSError(code, os.strerror(code))
+    # VOL_CAPABILITIES_INTERFACES is word 1 in both arrays.
+    flag = 0x00080000  # VOL_CAP_INT_RENAME_EXCL
+    if result[0] != ctypes.sizeof(result) or not result[6] & flag:
+        return "unknown"
+    return "supported" if result[2] & flag else "unsupported"
+
+
+def diagnose_probe(folder):
+    volume = folder.parent
+    require(volume.parent == Path("/Volumes") and volume.is_mount()
+            and volume.resolve(strict=True) == volume
+            and re.fullmatch(r"SynologyPilotTest-[0-9a-f]{16}", folder.name),
+            "Supply the exact disposable probe folder under the mounted volume")
+    result = dict(exclusive_rename=rename_support(volume), folder_present=False)
+    try:
+        info = folder.lstat()
+    except FileNotFoundError:
+        return result
+    require(stat.S_ISDIR(info.st_mode), "Expected an unlinked test directory")
+    with directory(folder, (), volume.stat().st_dev) as fd:
+        names = {}
+        for name in ("source", "occupied", "renamed"):
+            try:
+                os.stat(name, dir_fd=fd, follow_symlinks=False)
+                names[name] = True
+            except FileNotFoundError:
+                names[name] = False
+        result.update(folder_present=True, files=names)
+    return result
+
+
+def probe_rename(fd, source, target):
+    try:
+        exclusive(fd, source, target)
+    except FileExistsError:
+        raise
+    except OSError as exc:
+        raise OSError(exc.errno, f"Exclusive rename {source} -> {target} failed ({exc.strerror})") from exc
+
+
 def probe(folder, device):
     # The caller creates a new disposable directory outside the indexed tree.
     with directory(folder, (), device) as fd:
+        print("Creating disposable files", flush=True)
         for name in ("source", "occupied"):
             with os.fdopen(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
                                    0o600, dir_fd=fd), "wb") as out:
                 out.write(secrets.token_bytes(64))
+        print("Checking disposable files", flush=True)
         first, second = (file_info(fd, name, device) for name in ("source", "occupied"))
+        print("Testing refusal to overwrite an occupied name", flush=True)
         try:
-            exclusive(fd, "source", "occupied")
+            probe_rename(fd, "source", "occupied")
         except FileExistsError:
             pass
         else:
@@ -84,7 +143,8 @@ def probe(folder, device):
         require(first == file_info(fd, "source", device) and second == file_info(fd, "occupied", device),
                 "Disposable collision test changed a file")
         for start, end in (("source", "renamed"), ("renamed", "source")):
-            exclusive(fd, start, end)
+            print(f"Testing exclusive rename {start} -> {end}", flush=True)
+            probe_rename(fd, start, end)
             sig, digest = file_info(fd, end, device)
             require(sig[:3] == first[0][:3] and digest == first[1] and start not in os.listdir(fd),
                     "Disposable rename changed file identity or contents")
@@ -361,6 +421,9 @@ def run_probe(db, roots, ask=approve):
         return
     require(identity(roots) == mount, "Mount changed")
     record(db, "probe", passed=False)
+    require(rename_support(base) != "unsupported",
+            "This mount reports no exclusive rename support. Pilot blocked")
+    print("Creating disposable directory", flush=True)
     folder.mkdir(mode=0o700)
     probe(folder, mount["share"][0])
     require(identity(roots) == mount, "Mount changed")
@@ -371,6 +434,8 @@ def run_probe(db, roots, ask=approve):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+    diagnostic = sub.add_parser("diagnose", help="Read mount capabilities and disposable names only")
+    diagnostic.add_argument("folder", type=Path)
     for mode in ("probe", "prepare"):
         p = sub.add_parser(mode)
         p.add_argument("--mobile", required=True, type=Path)
@@ -381,6 +446,9 @@ def main():
         sub.add_parser(mode)
     args = parser.parse_args()
     require(sys.platform == "darwin", "Requires macOS exclusive renames")
+    if args.command == "diagnose":
+        print(json.dumps(diagnose_probe(args.folder), indent=2))
+        return
     os.umask(0o077)
     state = Path.home() / "Library/Application Support/SynologyPhotoScan"
     with locked(state) as db:
@@ -403,4 +471,6 @@ if __name__ == "__main__":
         main()
     except (OSError, ValueError, RuntimeError, sqlite3.Error, KeyError, TypeError,
             AttributeError, EOFError, KeyboardInterrupt, subprocess.SubprocessError) as exc:
+        if len(sys.argv) > 1 and sys.argv[1] in ("probe", "diagnose"):
+            sys.exit(f"Stopped: {exc}. No archive renames. Do not prepare or apply after a failed probe.")
         sys.exit(f"Stopped: {exc}. Keep pilot.sqlite. If interrupted, check status before retrying.")
