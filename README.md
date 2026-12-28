@@ -70,6 +70,7 @@ This reads the same local snapshot as the dashboard and prints aggregate counts.
 
 - **Uncertain dates** groups held files by extension and the first reason the scanner could not assign a month. WhatsApp-style names and calendar patterns can overlap. They are clues only.
 - **Destination conflicts** counts blocked files and distinct target paths separately. An occupied target already exists in the inventory. Competing proposals point at the same path. Content stays unknown when saved evidence is insufficient.
+- **Photo projection** models one destination per capture year/month and clean filename, across both roots. It excludes undated photos and proposed quarantine copies. This hypothetical grouping can reveal new collisions and split existing ones. For groups with differing bytes it compares recorded original clock times to the second. Neither equal nor differing timestamps establish visual identity.
 - **AAE** counts exact names, copy suffix variants and possible edited names such as `IMG_E1234`. Multiple candidates may include a Live Photo pair or unrelated files. The action counts include each candidate path once. The report contains no AAE contents, so these matches cannot establish which file owns an edit.
 
 ### Review proposals in your browser

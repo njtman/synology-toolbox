@@ -40,6 +40,29 @@ class InvestigationTests(unittest.TestCase):
         self.assertEqual(result["content_by_target"],
                          {"verified_identical": 1, "different": 1, "unknown": 1})
 
+    def test_month_projection(self):
+        def photo(path, month, size, date):
+            return item(path, month=month, size=size, tags={"ExifIFD:DateTimeOriginal": date})
+
+        files = [
+            photo("folder/a (1).jpg", "2021/06", 1, "2021:06:02 12:00:00"),
+            photo("folder/a (2).jpg", "2021/07", 2, "2021:07:02 12:00:00"),
+            photo("elsewhere/A.JPG", "2021/06", 3, "2021:06:02 13:00:00"),
+            photo("b.jpg", "2021/06", 1, "2021:06:02 12:00:00"),
+            photo("b (1).jpg", "2021/06", 2, "2021:06:02 12:00:00"),
+            item("a (3).jpg"), item("a (4).jpg", "quarantine", month="2021/06"),
+            item("a.mov", month="2021/06"), item("a (1).mov", month="2021/06"),
+        ]
+        for entry in files[:2]:
+            entry.update(destination="/secret/folder/a.jpg", reasons=["destination conflict"])
+        result = scanner.destination_conflicts(files)
+        self.assertEqual(result["different_content_by_month"], {"multiple_months": 1})
+        projection = result["photo_projection"]
+        self.assertEqual(projection["undated_photos_excluded"], 1)
+        self.assertEqual(projection["content_by_target"], {"different": 2})
+        self.assertEqual(projection["original_times_for_different_content"],
+                         {"different_clock_times": 1, "same_clock_time": 1})
+
     def test_aae_candidate_counts(self):
         files = [item("1/IMG_0001.jpg", "rename"), item("2/IMG_0001.jpg", "keep"),
                  item("IMG_0001.aae"), item("IMG_0001 (2).AAE"), item("IMG_E0001.aae"),

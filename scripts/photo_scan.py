@@ -244,9 +244,10 @@ def capture_month(tags):
     return assess_month(tags)[0]
 
 
-def capture_time(item):
+def capture_time(item, original_only=False):
     # Prefer the original local capture time over container creation timestamps.
-    for field in ("DateTimeOriginal", "CreationDate", "CreateDate"):
+    fields = ("DateTimeOriginal",) if original_only else ("DateTimeOriginal", "CreationDate", "CreateDate")
+    for field in fields:
         for tag, value in item["tags"].items():
             if tag.split(":")[-1] != field:
                 continue
@@ -743,6 +744,57 @@ def uncertain_dates(files):
                 causes_by_media=causes, filename_hints=hints)
 
 
+def content_status(members):
+    if len(members) < 2:
+        return "unknown"
+    hashes = {i["sha256"] for i in members if i.get("sha256")}
+    if len({i["size"] for i in members}) > 1 or len(hashes) > 1:
+        return "different"
+    if all(i.get("verified") and i.get("sha256") for i in members):
+        return "verified_identical"
+    return "unknown"
+
+
+def capture_month_projection(files):
+    """Model one folder per recorded month, independent of current paths."""
+    groups = defaultdict(list)
+    undated = 0
+    for item in files:
+        if item["ext"] not in PHOTOS or item["action"] == "quarantine":
+            continue
+        month = item.get("month")
+        if not month:
+            undated += 1
+            continue
+        path = Path(item["path"])
+        clean = COPY.sub("", path.stem) + path.suffix
+        groups[month, key(clean)].append(item)
+
+    content = Counter()
+    timing = Counter()
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        status = content_status(group)
+        content[status] += 1
+        if status != "different":
+            continue
+        # Use only original capture tags, never filesystem or encoding times.
+        times = []
+        for item in group:
+            stamp = capture_time(item, original_only=True)
+            if stamp:
+                times.append(stamp.replace(tzinfo=None, microsecond=0))
+        if len(set(times)) > 1:
+            timing["different_clock_times"] += 1
+        elif len(times) == len(group):
+            timing["same_clock_time"] += 1
+        else:
+            timing["incomplete_original_times"] += 1
+    return dict(undated_photos_excluded=undated, colliding_targets=sum(content.values()),
+                content_by_target=content, original_times_for_different_content=timing)
+
+
 def destination_conflicts(files):
     occupied = defaultdict(list)
     proposals = defaultdict(list)
@@ -760,6 +812,7 @@ def destination_conflicts(files):
 
     causes = Counter()
     content = Counter()
+    placement = Counter()
     for target in blocked:
         existing = occupied.get(target, [])
         incoming = proposals[target]
@@ -768,17 +821,22 @@ def destination_conflicts(files):
         else:
             causes["competing" if len(incoming) > 1 else "unseen_occupant"] += 1
         members = existing + incoming
-        if len(members) < 2:
-            content["unknown"] += 1
-        elif len({i["size"] for i in members}) > 1 or len({
-                i["sha256"] for i in members if i.get("sha256")}) > 1:
-            content["different"] += 1
-        elif all(i.get("verified") and i.get("sha256") for i in members):
-            content["verified_identical"] += 1
+        status = content_status(members)
+        content[status] += 1
+        if status != "different":
+            continue
+        if any(i["ext"] not in PHOTOS for i in members):
+            placement["other_media"] += 1
+        elif any(not i.get("month") for i in members):
+            placement["uncertain_month"] += 1
+        elif len({i["month"] for i in members}) == 1:
+            placement["same_month"] += 1
         else:
-            content["unknown"] += 1
+            placement["multiple_months"] += 1
     return dict(files=sum(operations.values()), by_operation=operations, targets=len(blocked),
-                causes_by_target=causes, content_by_target=content)
+                causes_by_target=causes, content_by_target=content,
+                different_content_by_month=placement,
+                photo_projection=capture_month_projection(files))
 
 
 def sidecar_candidates(files):
