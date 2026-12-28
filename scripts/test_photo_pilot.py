@@ -75,6 +75,37 @@ class PilotTests(unittest.TestCase):
             self.assertEqual(pilot.reconcile(db)[1], 0)
             self.assertEqual(self.source.read_bytes(), b"example 0")
 
+    def test_reuse_inventory_after_verified_single_writer_rollback(self):
+        before = self.report.read_bytes()
+        with pilot.locked(self.state) as db:
+            pilot.prepare(db, self.state, self.roots, 1, single_writer=True)
+            self.assertTrue(pilot.execute(db, self.state, False, confirm))
+            self.assertTrue(pilot.execute(db, self.state, True, confirm))
+            prior, _, _, sigs = pilot.replay(db)
+        with pilot.locked(self.state) as db, patch.object(pilot.scan, "run", side_effect=AssertionError):
+            for limit in (2, 10):
+                pilot.prepare(db, self.state, self.roots, limit, single_writer=True)
+                plan, count, _, _ = pilot.replay(db)
+                self.assertEqual(len(plan["moves"]), limit)
+                self.assertEqual(count, 0)
+                self.assertEqual(plan["moves"][0]["sig"], sigs[0])
+                self.assertEqual(plan["moves"][0]["sha256"], prior["moves"][0]["sha256"])
+            self.assertTrue(pilot.execute(db, self.state, False, confirm))
+            self.assertEqual(pilot.reconcile(db)[1], 10)
+            self.assertTrue(pilot.execute(db, self.state, True, confirm))
+        self.assertEqual(self.report.read_bytes(), before)
+
+    def test_changed_restored_file_blocks_inventory_reuse(self):
+        with pilot.locked(self.state) as db:
+            pilot.prepare(db, self.state, self.roots, 1, single_writer=True)
+            pilot.execute(db, self.state, False, confirm)
+            pilot.execute(db, self.state, True, confirm)
+            previous = pilot.last(db, "plan")
+            self.source.write_bytes(b"changed 0")
+            with self.assertRaises(ValueError):
+                pilot.prepare(db, self.state, self.roots, 10, single_writer=True)
+            self.assertEqual(pilot.last(db, "plan"), previous)
+
     def test_single_writer_last_check_after_intent_in_both_directions(self):
         original = pilot.record
         def collide(db, kind, **fields):

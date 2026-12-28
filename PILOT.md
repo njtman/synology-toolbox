@@ -47,7 +47,9 @@ Status checks both paths and bytes, and can reconcile an interrupted intent loca
 python3 scripts/photo_pilot.py rollback
 ```
 
-Review the reverse order and give separate approval. Run status again. Expect zero files at proposed names. Verify the originals and test controlled upload resumption before expanding scope. After rollback, prepare a new pilot only from a refreshed inventory.
+Review the reverse order and give separate approval. Run status again. Expect zero files at proposed names. Verify the originals. If the same share stayed mounted, all other writers stayed paused and nothing else changed, you can repeat just the prepare command with a larger limit up to ten. Preparation checks the previous batch against the journal and rechecks the selected files. It accepts the exact change timestamp recorded after rollback and retains the previous hash. The restored photo may be selected again. The saved inventory stays unchanged.
+
+If uploads resumed or files changed elsewhere, refresh the inventory first. Checking the previous batch cannot detect new companions in other folders. Test controlled upload resumption before scaling beyond the pilot.
 
 ## If interrupted
 

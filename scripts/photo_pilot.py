@@ -283,16 +283,30 @@ def prepare(db, state, roots, limit, single_writer=False):
         old, count, pending, _ = replay(db)
         require(not count and pending is None, "Existing pilot active. Check status and rollback first")
     report = latest(state)
-    if previous and last(db, "intent")[0] > previous:
-        require(report.parent.name != old["inventory"], "Rescan after a prior pilot")
     data = scan.read_report(report)
     require(data.get("mount") == mount, "Run a fresh scan with these exact roots and the updated scanner")
     require(1 <= limit <= 10, "Choose between one and ten renames")
+    restored = {}
+    if previous and report.parent.name == old["inventory"]:
+        require(old["mount"] == mount, "Previous pilot used a different mount")
+        print("Checking the previous batch against the journal.", flush=True)
+        _, count, sigs = reconcile(db)
+        require(count == 0, "Previous rollback is incomplete")
+        restored = {move["source"]: (move, sig) for move, sig in zip(old["moves"], sigs)}
     moves = []
     for move in candidates(data, roots):
         print(f"Checking candidate {len(moves)+1}/{limit}", flush=True)
         with directory(roots[0], Path(move["source"]).parent.parts, mount["share"][0]) as fd:
             move["folder"] = os.fstat(fd).st_ino
+            if move["source"] in restored:
+                # A rename can update ctime. Only accept the exact signature recorded
+                # by the verified rollback, never the current timestamp on its own.
+                prior, sig = restored[move["source"]]
+                require(prior["target"] == move["target"] and prior["folder"] == move["folder"]
+                        and sig[:3] == move["sig"][:3]
+                        and move["sha256"] in (None, prior["sha256"]),
+                        "Prior batch disagrees with inventory. Rescan before preparing")
+                move.update(sig=sig, sha256=prior["sha256"])
             moved, _ = position(fd, move, mount["share"][0], initial=True)
             require(not moved, "Source already moved")
         moves.append(move)
@@ -395,7 +409,7 @@ def execute(db, state, reverse, ask=approve):
     if not reverse:
         event_id, intent = last(db, "intent")
         require(event_id <= last(db, "plan")[0] or not intent["reverse"],
-                "Finish rollback, rescan and prepare a new pilot")
+                "Finish rollback and prepare a new pilot")
         require(latest(state).parent.name == plan["inventory"], "Newer inventory. Review it first")
         if not single_writer:
             require(last(db, "probe")[1] == plan["mount"], "Missing matching share probe")
