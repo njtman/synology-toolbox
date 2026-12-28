@@ -916,17 +916,31 @@ def destination_conflicts(files):
 
 
 def aae_camera_hint(path):
-    """Remove one uppercase O only in the two observed AAE camera patterns."""
+    """Parse the camera number separately from the optional copy suffix."""
     path = Path(path)
     if path.suffix.casefold() != ".aae":
         return None
-    stem = COPY.sub("", path.stem)
-    match = re.fullmatch(r"IMG_(?:O([0-9]{4})|([0-9]{4})O)", stem)
-    if not match:
+    stem = path.stem
+    if stem.startswith("IMG_O"):
+        stem = stem.replace("IMG_O", "IMG_", 1)
+        pattern = "prefix_O"
+    elif COPY.sub("", stem).endswith("O"):
+        stem = stem.replace("O", "", 1)
+        pattern = "copy_before_O" if path.stem.endswith(")O") else "suffix_O"
+    else:
         return None
-    if match[1]:
-        return "prefix_O", "img_" + match[1]
-    return "suffix_O", "img_" + match[2]
+    base = COPY.sub("", stem)
+    if not re.fullmatch(r"IMG_[0-9]{4}", base):
+        return None
+    return pattern, key(base), key(stem)
+
+
+def masked_aae_pattern(path):
+    stem = Path(path).stem
+    prefix = "IMG_" if stem.startswith("IMG_") else ""
+    masked = "".join("#" if c.isdigit() else c if c in "Oo-_. ()" else "?"
+                     for c in stem[len(prefix):])
+    return prefix + masked[:48]
 
 
 def sidecar_candidates(files):
@@ -943,6 +957,8 @@ def sidecar_candidates(files):
     evidence = Counter()
     multiplicity = Counter()
     patterns = Counter()
+    unmatched_patterns = Counter()
+    copy_matches = Counter()
     outcomes = Counter()
     single_asset_claims = Counter()
     affected = {}
@@ -951,7 +967,7 @@ def sidecar_candidates(files):
         stem = companion_stem(sidecar)
         hint = aae_camera_hint(sidecar["path"])
         if hint:
-            pattern, base = hint
+            pattern, base, stem = hint
             patterns[pattern] += 1
         else:
             base = COPY.sub("", stem)
@@ -961,6 +977,13 @@ def sidecar_candidates(files):
             prefix = "img_" if base.startswith("img_e") else "img_e"
             candidates.extend(media.get(prefix + camera[1], []))
         exact = [i for i in candidates if companion_stem(i) == stem]
+        if hint and stem != base:
+            if len(exact) > 1:
+                copy_matches["multiple_files"] += 1
+            elif exact:
+                copy_matches["one_file"] += 1
+            else:
+                copy_matches["none"] += 1
         if hint and candidates:
             evidence[pattern] += 1
         elif exact:
@@ -975,6 +998,7 @@ def sidecar_candidates(files):
             multiplicity["one" if len(candidates) == 1 else "multiple"] += 1
         if not candidates:
             outcomes["no_match"] += 1
+            unmatched_patterns[masked_aae_pattern(sidecar["path"])] += 1
         elif len(candidates) == 1:
             outcomes["one_file"] += 1
             single_asset_claims[(candidates[0]["path"],)] += 1
@@ -990,6 +1014,7 @@ def sidecar_candidates(files):
             for item in changed:
                 affected[item["path"]] = item["action"]
     return dict(files=len(sidecars), capital_O_patterns=patterns, candidate_outcomes=outcomes,
+                same_copy_number=copy_matches, unmatched_patterns=dict(unmatched_patterns.most_common(10)),
                 single_candidates_with_multiple_sidecars=sum(n > 1 for n in single_asset_claims.values()),
                 strongest_hint=evidence, candidate_counts=multiplicity,
                 sidecars_with_proposed_changes_to_candidates=sidecars_with_changes,

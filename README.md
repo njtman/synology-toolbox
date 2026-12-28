@@ -87,6 +87,8 @@ This reads the same local snapshot as the dashboard and prints aggregate counts.
 - **AAE** counts exact names, copy suffix variants and possible edited names such as `IMG_E1234`. Multiple candidates may include a Live Photo pair or unrelated files. The action counts include each candidate path once. The report contains no AAE contents, so these matches cannot establish which file owns an edit.
 - For camera sidecars such as `IMG_O0851.aae` and `IMG_0851O.aae`, the diagnostic looks for `IMG_0851` across both roots, preserving all four digits. It counts one possible file, one linked Live Photo pair, multiple possible originals and unmatched sidecars separately. This lookup leaves the saved proposals intact.
 
+Numbered variants such as `IMG_0851 (2)O.aae`, `IMG_0851O (2).aae` and `IMG_O0851 (2).aae` also get a separate count of candidates with the same copy number. Copy numbers may have been assigned independently. The lookup retains all candidates for that camera number. The ten most frequent unmatched patterns mask digits and letters other than the camera prefix and O/o.
+
 ### Inspect AAE metadata
 
 Run the [AAE diagnostic](scripts/photo_aae.py) on five temporary examples, including a deliberately malformed file.

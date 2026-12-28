@@ -112,6 +112,20 @@ class InvestigationTests(unittest.TestCase):
                      "IMG_O0851O.aae", "IMG_0851O.jpg", "OTHER_0851O.aae"):
             self.assertIsNone(scanner.aae_camera_hint(name))
 
+    def test_copy_number_before_and_after_capital_o(self):
+        files = [item("IMG_0123 (2)O.aae"), item("IMG_0123O (2).AAE"),
+                 item("IMG_O0123 (3).AAE"), item("IMG_0123 (10)O.aae"),
+                 item("one/IMG_0123 (2).HEIC"), item("two/IMG_0123 (2).jpg"),
+                 item("IMG_0123 (3).mov"), item("IMG_0123.jpg"),
+                 item("personal-4567.aae")]
+        result = scanner.sidecar_candidates(files)
+        self.assertEqual(result["capital_O_patterns"],
+                         {"copy_before_O": 2, "suffix_O": 1, "prefix_O": 1})
+        self.assertEqual(result["same_copy_number"], {"multiple_files": 2, "one_file": 1, "none": 1})
+        self.assertEqual(result["candidate_outcomes"], {"multiple_possible_originals": 4, "no_match": 1})
+        self.assertEqual(result["unmatched_patterns"], {"????o???-####": 1})
+        self.assertNotIn("personal", json.dumps(result))
+
     def test_capital_o_reused_names_and_pairs(self):
         files = [item("IMG_O0123.aae"), item("year1/IMG_0123.jpg"), item("year2/IMG_0123 (1).jpg"),
                  item("IMG_0456O (2).AAE"), item("IMG_0456.heic", partner="/secret/IMG_0456.mov"),
