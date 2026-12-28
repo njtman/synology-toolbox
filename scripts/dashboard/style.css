@@ -21,7 +21,7 @@ h1,h2,h3 { color:var(--ink); margin:0 }
 h1 { font-size:31px; letter-spacing:-1.1px }
 #total { font-size:16px; color:var(--ink); font-weight:600 }
 .card { background:white; border:1px solid var(--line); border-radius:12px; box-shadow:0 2px 3px #1c365006; padding:18px 21px; min-width:0 }
-#actions { display:grid; grid-template-columns:repeat(6,1fr); gap:5px }
+#actions { display:grid; grid-template-columns:repeat(7,1fr); gap:5px }
 #actions button { padding:9px 14px; text-align:left; border-radius:8px; border:1px solid transparent }
 #actions button:hover,#actions button[aria-pressed=true] { background:var(--tint); border-color:var(--accent) }
 #actions span,.badge { display:inline-flex; align-items:center; gap:7px; font-size:13px; font-weight:550 }
@@ -35,9 +35,11 @@ small,footer { color:var(--muted); font-size:12px }
 .review { --accent:#da8c19; --tint:#fff5dc }
 .move { --accent:#159583; --tint:#e2f7f2 }
 .reunite { --accent:#8761cd; --tint:#f2ecff }
+.associate { --accent:#007879; --tint:#e1f7f5 }
 .quarantine { --accent:#ce5f6a; --tint:#fcebed }
 .toolbar { margin:22px 0 15px; border-bottom:1px solid var(--line); flex-wrap:wrap }
-nav { gap:25px }
+nav { gap:25px; flex-wrap:wrap }
+.warning { color:#935600; font-weight:600 }
 nav button { padding:14px 1px; font-weight:550; border-bottom:3px solid transparent; color:var(--muted) }
 nav button[aria-pressed=true] { color:var(--blue); border-color:var(--blue) }
 nav small { margin-left:6px; font-weight:400 }
@@ -51,6 +53,13 @@ select { max-width:240px }
 select.active { color:var(--blue); border-color:#7298dd }
 #clear,#back,.link { color:var(--blue); font-weight:550; font-size:13px }
 #clear { margin-left:auto }
+#queue { margin-top:16px; border-left:4px solid #da8c19 }
+.queueControls { display:flex; align-items:center; flex-wrap:wrap; gap:12px }
+.decision { background:#234ea8; color:white; font-size:13px; padding:9px 14px; border-radius:7px }
+.decision:disabled { background:#607086; opacity:1 }
+#guidance { margin:12px 0 0; max-width:90ch }
+#details .decision { display:block; margin-top:14px }
+.advice { margin:5px 0 14px; padding-left:12px; border-left:3px solid #da8c19 }
 .charts { display:grid; grid-template-columns:1.55fr 1fr; gap:16px; margin-top:16px }
 h2 { font-size:15px; letter-spacing:-.25px }
 #years { height:120px; display:flex; overflow-x:auto; gap:4px; margin-top:8px }

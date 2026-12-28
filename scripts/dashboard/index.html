@@ -33,6 +33,17 @@
       <select id="reason" aria-label="Review reason"></select>
       <button id="clear">Reset filters</button>
     </div>
+    <section id="queue" class="card" hidden aria-label="Review decisions">
+      <div class="queueControls">
+        <select id="scope" aria-label="Review status">
+          <option value="pending">Pending</option>
+          <option value="deferred">Deferred</option>
+        </select>
+        <button id="bulk" class="decision"></button>
+        <small id="storage"></small>
+      </div>
+      <p id="guidance"></p>
+    </section>
     <div class="charts">
       <section class="card"><h2>Capture year</h2><div id="years"></div></section>
       <section class="card"><h2 id="breakdown"></h2><div id="bars"></div></section>
@@ -59,6 +70,7 @@
   <div class="dialoghead"><button id="back">‹ Back</button><button id="close" aria-label="Close details">×</button></div>
   <div id="details"></div>
 </dialog>
+<script type="application/json" id="audit"><!--AUDIT--></script>
 <script type="application/json" id="data"><!--DATA--></script>
 <script>/*SCRIPT*/</script>
 </body>

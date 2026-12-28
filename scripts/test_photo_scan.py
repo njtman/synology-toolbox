@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sqlite3
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -35,6 +36,38 @@ class ScannerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             scanner.check_share(self.roots)
 
+    def test_inventory_heartbeat_and_cancellation(self):
+        started = threading.Event()
+        waiting = threading.Event()
+
+        class ProgressLog(io.StringIO):
+            def write(self, line):
+                if "in progress" in line:
+                    started.set()
+                if "waiting" in line and started.is_set():
+                    waiting.set()
+                return super().write(line)
+
+        (self.month / "sensitive.jpg").write_bytes(b"synthetic")
+        with patch.object(scanner, "check_share", return_value=self.share), \
+                contextlib.closing(sqlite3.connect(":memory:")) as db, \
+                contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(ProgressLog()) as log:
+            scan = scanner.Scan(self.roots, db)
+            with scanner.inventory_progress(scan, interval=0.01):
+                self.assertIn("starting", log.getvalue())
+                scan.inventory()
+                self.assertTrue(waiting.wait(2))
+            self.assertEqual(out.getvalue(), "")
+            self.assertNotIn("sensitive", log.getvalue())
+            self.assertIn("complete", log.getvalue())
+            self.assertEqual(len(scan.items), 1)
+            log.truncate(0)
+            with self.assertRaises(KeyboardInterrupt):
+                with scanner.inventory_progress(scan):
+                    raise KeyboardInterrupt
+            self.assertNotIn("complete", log.getvalue())
+
     def test_real_metadata_and_resume(self):
         gif = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==")
         original = self.month / "private.gif"
@@ -61,6 +94,49 @@ class ScannerTests(unittest.TestCase):
         self.assertIn(0, [json.loads(p.read_text())["verified_duplicate_groups"]
                           for p in self.state.glob("*/summary.json")])
 
+    def test_verified_numbered_copies_choose_one_keeper_online_and_offline(self):
+        for n in (10, 2, 3):
+            (self.month / f"photo ({n}).jpg").write_bytes(b"identical")
+        with patch.object(scanner, "metadata", lambda batch: {str(i["path"]): {} for i in batch}):
+            self.assertEqual(self.scan(), 0)
+        report = next(self.state.glob("*/private.json"))
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            scanner.reclassify(report, self.mobile)
+        for path in (report, next(report.parent.glob("offline-*/private.json"))):
+            data = json.loads(path.read_text())
+            self.assertEqual(data["summary"]["resolved_numbered_groups"], 1)
+            self.assertEqual(data["summary"]["counts"], {"rename": 1, "quarantine": 2})
+            keeper = str(self.month / "photo (2).jpg")
+            for item in data["files"]:
+                self.assertTrue(item["verified"])
+                if item["path"] == keeper:
+                    self.assertEqual(item["destination"], str(self.month / "photo.jpg"))
+                else:
+                    self.assertEqual(item["retained"], keeper)
+                    self.assertNotIn("destination", item)
+
+    def test_numbered_tie_blockers(self):
+        for blocker in ("occupied", "other proposal", "sidecar", "different folders"):
+            with self.subTest(blocker=blocker):
+                plan = scanner.Classification()
+                for n in (1, 2):
+                    folder = self.month
+                    if blocker == "different folders" and n == 2:
+                        folder = self.mobile / "2024/01"
+                    plan.items.append(dict(path=folder / f"photo ({n}).jpg", root=0,
+                                           ext="jpg", tags={}, reasons=[], verified=True, sha256="match"))
+                if blocker == "occupied":
+                    plan.occupied.add(scanner.key(self.month / "PHOTO.jpg"))
+                elif blocker == "other proposal":
+                    plan.items.append(dict(path=self.month / "photo (3).jpg", root=0,
+                                           ext="jpg", tags={}, reasons=[]))
+                elif blocker == "sidecar":
+                    plan.items.append(dict(path=self.month / "photo (1).aae", root=0,
+                                           ext="aae", tags={}, reasons=[]))
+                plan.propose()
+                self.assertEqual(plan.resolved_numbered_groups, 0)
+                self.assertTrue(all(i["action"] == "review" for i in plan.items))
+
     def test_decisions(self):
         files = [self.month / "A.jpg", self.month / "a (1).jpg", self.month / "solo (2).jpg",
                  self.month / "pair.jpg", self.other / "movie.mov", self.other / "chat.jpg",
@@ -79,9 +155,46 @@ class ScannerTests(unittest.TestCase):
         report = json.loads(next(self.state.glob("*/private.json")).read_text())
         items = {i["path"]: i for i in report["files"]}
         self.assertEqual([items[str(p)]["action"] for p in files],
-                         ["keep", "review", "rename", "review", "review", "review",
-                          "move", "review", "review", "review", "review", "review"])
+                         ["keep", "keep", "rename", "review", "review", "review",
+                          "move", "review", "review", "review", "keep", "keep"])
         self.assertEqual(items[str(files[6])]["destination"], str(self.month / "standalone.mp4"))
+        self.assertEqual(report["summary"]["preserved_suffixes"], {"keep": 3})
+        for index in (1, 10, 11):
+            self.assertNotIn("destination", items[str(files[index])])
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            source = next(self.state.glob("*/private.json"))
+            scanner.reclassify(source)
+        offline = json.loads(next(source.parent.glob("offline-*/summary.json")).read_text())
+        self.assertEqual(offline["preserved_suffixes"], {"keep": 3})
+        self.assertEqual(offline["verified_duplicate_groups"], 0)
+
+    def test_preserved_relocation_checks_fallback(self):
+        for conflict in ("free", "occupied", "competing", "unknown"):
+            with self.subTest(conflict=conflict):
+                plan = scanner.Classification()
+                plan.months["2023/08"].add(self.month)
+                def add(folder, name, size):
+                    path = folder / name
+                    plan.occupied.add(scanner.key(path))
+                    plan.items.append(dict(path=path, root=int(folder == self.other), ext="jpg",
+                                           size=size, reasons=[],
+                                           tags={"ExifIFD:DateTimeOriginal": "2023:08:14 12:00:00"}))
+                add(self.month, "photo.jpg", 10)
+                add(self.other, "photo (1).jpg", 10 if conflict == "unknown" else 12)
+                if conflict == "occupied":
+                    add(self.month, "PHOTO (1).JPG", 15)
+                if conflict == "competing":
+                    add(self.other, "photo (1) (2).jpg", 15)
+                plan.propose()
+                incoming = plan.items[1]
+                if conflict == "free":
+                    self.assertEqual(incoming["action"], "move")
+                    self.assertEqual(incoming["destination"], self.month / "photo (1).jpg")
+                    self.assertTrue(incoming["preserved_suffix"])
+                else:
+                    self.assertEqual(incoming["action"], "review")
+                    self.assertIn("destination conflict", incoming["reasons"])
+                    self.assertNotIn("preserved_suffix", incoming)
 
     def test_dates(self):
         self.assertIsNone(scanner.capture_month({"ExifIFD:DateTimeOriginal": "2024:02:03 00:00:00",
@@ -147,6 +260,70 @@ class ScannerTests(unittest.TestCase):
                          ["keep", "reunite", "rename", "move", "keep", "keep", "keep", "quarantine"])
         self.assertEqual(result["files"][1]["destination"], str(self.month / "pair.mov"))
         self.assertNotIn("stale", str(result))
+
+    def test_reused_names_do_not_override_identifier_pair(self):
+        plan = scanner.Classification()
+        plan.months["2023/08"].add(self.month)
+        def add(folder, name, tags):
+            item = dict(path=folder / name, root=int(folder == self.other),
+                        tags=tags, reasons=[], ext=Path(name).suffix[1:].lower())
+            plan.items.append(item)
+            return item
+
+        still = add(self.month, "IMG_1000 (2).HEIC", {
+            "Apple:ContentIdentifier": "pair",
+            "ExifIFD:DateTimeOriginal": "2023:08:01 07:15:00"})
+        movie = add(self.other, "IMG_1000 (2).mov", {
+            "Keys:ContentIdentifier": "pair",
+            "Keys:CreationDate": "2023:08:01 07:15:00-04:00",
+            "QuickTime:CreateDate": "2023:08:01 11:15:00"})
+        old = add(self.mobile / "2018/05", "IMG_1000 (1).jpg", {})
+        other = add(self.mobile / "2023/09", "IMG_1000.HEIC",
+                    {"ExifIFD:DateTimeOriginal": "2023:09:05 07:15:00"})
+        plan.propose()
+        self.assertIsNone(movie["month"])
+        self.assertEqual(movie["action"], "reunite")
+        self.assertEqual(movie["destination"], still["path"].with_suffix(".mov"))
+        self.assertEqual(old["action"], "rename")
+        self.assertEqual(other["action"], "keep")
+        self.assertNotIn("related", movie)
+
+    def test_filename_requires_independent_timing_evidence(self):
+        for timestamp, held in [(None, False), ("2023:08:10 10:03:00", False),
+                                ("2023:08:10 10:00:05", True),
+                                ("2023:08:10 14:00:01+00:00", True)]:
+            with self.subTest(timestamp=timestamp):
+                plan = scanner.Classification()
+                photo = dict(path=self.month / "photo.jpg", root=0, ext="jpg", reasons=[],
+                             tags={"ExifIFD:DateTimeOriginal": "2023:08:10 10:00:00-04:00"})
+                movie = dict(path=self.month / "photo.mov", root=0, ext="mov", reasons=[],
+                             tags={"Keys:CreationDate": timestamp} if timestamp else {})
+                plan.items = [photo, movie]
+                plan.propose()
+                self.assertEqual(photo["action"], "review" if held else "keep")
+                self.assertEqual(movie["action"], photo["action"])
+
+    def test_copied_movie_keeps_group_protected(self):
+        plan = scanner.Classification()
+        for root, path in [(0, self.month / "a.heic"), (1, self.other / "a.mov"),
+                           (0, self.month / "a.mov")]:
+            item = dict(path=path, root=root, ext=path.suffix[1:], reasons=[],
+                        tags={"Keys:ContentIdentifier": "same"})
+            if item["ext"] == "mov":
+                item.update(verified=True, sha256="matching")
+            plan.items.append(item)
+        plan.propose()
+        self.assertTrue(all(i["action"] == "review" for i in plan.items))
+        self.assertTrue(all("identifier ambiguous" in i["reasons"] for i in plan.items))
+
+    def test_sidecar_does_not_link_unrelated_years(self):
+        plan = scanner.Classification()
+        for folder, ext in [(self.month, "aae"), (self.month, "jpg"),
+                            (self.mobile / "2019/02", "jpg")]:
+            plan.items.append(dict(path=folder / ("photo." + ext), root=0,
+                                   ext=ext, tags={}, reasons=[]))
+        plan.propose()
+        self.assertEqual([i["action"] for i in plan.items], ["review", "review", "keep"])
 
     def test_pair_holds(self):
         for risk in ("duplicate", "sidecar", "conflicting date", "occupied", "ambiguous"):

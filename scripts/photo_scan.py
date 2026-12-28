@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 
@@ -22,7 +23,7 @@ PHOTOS = set("jpg jpeg heic heif png webp gif tiff tif dng avif bmp cr2 cr3 nef 
 VIDEOS = set("mov mp4 m4v avi mpg mpeg mts m2ts 3gp mkv wmv webm".split())
 SIDECARS = {"aae", "xmp"}
 SKIP = {"@eadir", "#recycle", "#snapshot", ".snapshot", "@tmp"}
-COPY = re.compile(r" \([1-9][0-9]*\)$")
+COPY = re.compile(r" \(([1-9][0-9]*)\)$")
 BLOCK = 1024 * 1024
 TRANSIENT = {errno.EIO, errno.ETIMEDOUT, errno.ECONNRESET, errno.ENOTCONN,
              errno.ESTALE, errno.EHOSTUNREACH, errno.ENETDOWN}
@@ -212,7 +213,8 @@ def recorded_months(items, mobile):
     return months
 
 
-def capture_month(tags):
+def assess_month(tags):
+    """Return the capture month and the first reason that prevented assignment."""
     months = set()
     for name, raw in tags.items():
         if name.split(":")[-1] not in {"DateTimeOriginal", "CreationDate", "CreateDate"}:
@@ -223,15 +225,147 @@ def capture_month(tags):
         try:
             date = dt.datetime.strptime(value[:19], "%Y:%m:%d %H:%M:%S")
         except ValueError:
-            return None
+            return None, "invalid_date"
         if date.year < 1900 or date.year > dt.date.today().year + 1:
-            return None
+            return None, "invalid_date"
         if name.startswith("QuickTime:") and not re.search(r"(Z|[+-]\d\d:?\d\d)$", value):
             # A UTC container timestamp may fall in a different local month.
             if (date - dt.timedelta(hours=12)).month != (date + dt.timedelta(hours=14)).month:
-                return None
+                return None, "timezone_boundary"
         months.add(date.strftime("%Y/%m"))
-    return months.pop() if len(months) == 1 else None
+    if not months:
+        return None, "no_usable_tags"
+    if len(months) > 1:
+        return None, "conflicting_months"
+    return months.pop(), None
+
+
+def capture_month(tags):
+    return assess_month(tags)[0]
+
+
+def capture_time(item, original_only=False):
+    # Prefer the original local capture time over container creation timestamps.
+    fields = ("DateTimeOriginal",) if original_only else ("DateTimeOriginal", "CreationDate", "CreateDate")
+    for field in fields:
+        for tag, value in item["tags"].items():
+            if tag.split(":")[-1] != field:
+                continue
+            if field == "CreateDate" and not tag.startswith(("QuickTime:", "ExifIFD:")):
+                continue
+            try:
+                stamp = dt.datetime.fromisoformat(str(value).replace(":", "-", 2).replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if stamp.year >= 1900 and len(str(value)) >= 19:
+                return stamp
+    return None
+
+
+def companion_stem(item):
+    stem = Path(item["path"]).stem
+    if item["ext"] in SIDECARS and Path(stem).suffix[1:].lower() in PHOTOS | VIDEOS:
+        stem = Path(stem).stem
+    return key(stem)
+
+
+def check_companions(group, identified):
+    if len(group) < 2:
+        return
+    media = [i for i in group if i["ext"] not in SIDECARS]
+    for sidecar in group:
+        if sidecar["ext"] not in SIDECARS:
+            continue
+        local = [i for i in media if i["path"].parent == sidecar["path"].parent]
+        candidates = local or media
+        exact = [i for i in candidates if companion_stem(i) == companion_stem(sidecar)]
+        candidates = exact or local
+        # An edit in another directory cannot identify which reused name it belongs to.
+        if not local and len(candidates) > 1:
+            if len(candidates) != 2 or candidates[0].get("partner") != candidates[1]["path"]:
+                continue
+        if candidates:
+            hold([sidecar, *candidates], "possible edit companion")
+
+    # Identifier matches and unresolved identifiers have already been handled.
+    # A reused camera number cannot override either decision.
+    remaining = [i for i in media if i["path"] not in identified]
+    if not any(i["ext"] == "mov" for i in remaining):
+        return
+    movies = [(i, capture_time(i)) for i in remaining if i["ext"] == "mov"]
+    photos = [(i, capture_time(i)) for i in remaining if i["ext"] in PHOTOS]
+    for photo, still_time in photos:
+        for movie, clip_time in movies:
+            if still_time is None or clip_time is None:
+                continue
+            if still_time.tzinfo and clip_time.tzinfo:
+                delta = still_time - clip_time
+            else:
+                delta = still_time.replace(tzinfo=None) - clip_time.replace(tzinfo=None)
+            if abs(delta.total_seconds()) <= 5:
+                hold([photo, movie], "matching name and capture time")
+
+
+def resolve_numbered_copies(group, targets, occupied):
+    """Break a keeper tie only when the entire group owns one free target."""
+    destination = group[0].get("destination")
+    if not destination or key(destination) in occupied:
+        return False
+    contenders = targets[key(destination)]
+    if len(contenders) != len(group):
+        return False
+    folder = group[0]["path"].parent
+    numbered = {}
+    for item in group:
+        suffix = COPY.search(item["path"].stem)
+        if (item["reasons"] or item["path"].parent != folder or not suffix
+                or item.get("destination") != destination or COPY.search(destination.stem)):
+            return False
+        number = int(suffix[1])
+        if number in numbered:
+            return False
+        numbered[number] = item
+    keeper = numbered[min(numbered)]
+    contenders[:] = [keeper]
+    for item in group:
+        if item is not keeper:
+            item.pop("destination")
+            item.update(action="quarantine", retained=keeper["path"])
+    return True
+
+
+def preserve_conflicting_names(items, targets, occupied):
+    """Keep numbered names when the clean target has distinct contents."""
+    existing = defaultdict(list)
+    for item in items:
+        name = key(item["path"])
+        if name in targets:
+            existing[name].append(item)
+
+    revised = defaultdict(list)
+    for name, group in targets.items():
+        members = existing.get(name, []) + group
+        for item in group:
+            path = item["path"]
+            if (len(members) > 1 and not item["reasons"]
+                    and item["action"] in {"rename", "move"}
+                    and item["clean"] != path.name
+                    and all(content_status([item, other]) == "different"
+                            for other in members if other is not item)):
+                item["preserved_suffix"] = True
+                if item["action"] == "rename":
+                    item["action"] = "keep"
+                    item.pop("destination")
+                    continue
+                item["destination"] = item["destination"].with_name(path.name)
+            revised[key(item["destination"])].append(item)
+
+    # A fallback name can collide with an existing file or a different proposal.
+    for name, group in revised.items():
+        if name in occupied or len(group) > 1:
+            for item in group:
+                item.pop("preserved_suffix", None)
+                item["reasons"].append("destination conflict")
 
 
 class Classification:
@@ -241,6 +375,7 @@ class Classification:
         self.errors = []
         self.skipped = Counter()
         self.months = defaultdict(set)
+        self.associations = None
 
     def propose(self):
         names = defaultdict(list)
@@ -250,10 +385,7 @@ class Classification:
             item["action"] = "keep"
             item["month"] = capture_month(item["tags"])
             item["clean"] = COPY.sub("", path.stem) + path.suffix
-            stem = path.stem
-            if item["ext"] in SIDECARS and Path(stem).suffix[1:].lower() in PHOTOS | VIDEOS:
-                stem = Path(stem).stem
-            names[key(COPY.sub("", stem))].append(item)
+            names[COPY.sub("", companion_stem(item))].append(item)
             if item.get("verified"):
                 duplicates[item["sha256"]].append(item)
             for tag, value in item["tags"].items():
@@ -265,6 +397,7 @@ class Classification:
             if item["ext"] in SIDECARS:
                 item["reasons"].append("preserve edit sidecar")
         matches, self.pairs = identify_pairs(self.items)
+        identified = {i["path"] for _, group in matches for i in group}
         pairs = []
         for kind, group in matches:
             if kind in {"same_root", "split_between_roots"}:
@@ -275,19 +408,8 @@ class Classification:
             else:
                 hold(group, "identifier " + kind)
         for group in names.values():
-            if any(i["ext"] in SIDECARS for i in group):
-                hold(group, "possible companions by filename")
-                continue
-            photos = [i for i in group if i["ext"] in PHOTOS]
-            movies = [i for i in group if i["ext"] in VIDEOS]
-            for photo in photos:
-                for movie in movies:
-                    if photo.get("partner") == movie["path"]:
-                        continue
-                    if (photo["path"].parent == movie["path"].parent or
-                            not photo["month"] or not movie["month"] or
-                            photo["month"][:4] == movie["month"][:4]):
-                        hold([photo, movie], "possible companions by filename")
+            check_companions(group, identified)
+        tied_groups = []
         for group in duplicates.values():
             def rank(item):
                 path = item["path"]
@@ -296,9 +418,12 @@ class Classification:
 
             ordered = sorted(group, key=rank, reverse=True)
             keeper = ordered[0]
-            if any(i["reasons"] or "partner" in i or i.get("still_image_time")
-                   for i in group) or rank(keeper) == rank(ordered[1]):
+            if len(group) < 2 or any(i["reasons"] or "partner" in i or i.get("still_image_time")
+                                     for i in group):
                 hold(group, "review duplicate group")
+                continue
+            if rank(keeper) == rank(ordered[1]):
+                tied_groups.append(group)
                 continue
             for item in ordered[1:]:
                 item.update(action="quarantine", retained=keeper["path"])
@@ -328,10 +453,13 @@ class Classification:
                 item["destination"] = target
                 targets[key(target)].append(item)
                 item["action"] = "rename" if folder == path.parent else "move"
-        for name, group in targets.items():
-            if name in self.occupied or len(group) > 1:
-                for item in group:
-                    item["reasons"].append("destination conflict")
+        self.resolved_numbered_groups = 0
+        for group in tied_groups:
+            if resolve_numbered_copies(group, targets, self.occupied):
+                self.resolved_numbered_groups += 1
+            else:
+                hold(group, "review duplicate group")
+        preserve_conflicting_names(self.items, targets, self.occupied)
         for photo, movie in pairs:
             if movie["reasons"] and not photo["reasons"]:
                 photo["reasons"].append("partner requires review")
@@ -372,15 +500,48 @@ class Classification:
                 root = "other" if item["root"] else "mobile"
                 reasons[root].update(set(item["reasons"]) if not self.errors else ["incomplete scan"])
         summary = dict(complete=not self.errors, errors=len(self.errors), files=len(self.items),
+                       resolved_numbered_groups=self.resolved_numbered_groups,
+                       preserved_suffixes=Counter(i["action"] for i in self.items if i.get("preserved_suffix")),
                        offline=offline, review_reasons=reasons, pairs=self.pairs,
                        layout=layout_summary(self.items, self.months),
                        counts=counts, bytes_by_action=sizes, skipped=self.skipped,
                        verified_duplicate_groups=len({i["sha256"] for i in self.items
                                                       if i.get("verified")}))
+        if self.associations is not None:
+            summary["aae_associations"] = self.associations
         write_json(output / "private.json", dict(summary=summary, errors=self.errors, files=self.items))
         write_json(output / "summary.json", summary)
         return summary
 
+
+
+@contextmanager
+def inventory_progress(scan, interval=5):
+    started = time.monotonic()
+    stopped = threading.Event()
+
+    def report(status):
+        elapsed = int(time.monotonic() - started)
+        print(f"Inventory {status} · {elapsed}s · {scan.directories:,} folders checked"
+              f" · {len(scan.items):,} files found · {len(scan.errors):,} errors",
+              file=sys.stderr, flush=True)
+
+    def heartbeat():
+        previous = (0, 0)
+        while not stopped.wait(interval):
+            current = (scan.directories, len(scan.items))
+            report("waiting for folder listing" if current == previous else "in progress")
+            previous = current
+
+    report("starting")
+    worker = threading.Thread(target=heartbeat, daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        stopped.set()
+        worker.join()
+    report("incomplete" if scan.errors else "complete")
 
 
 class Scan(Classification):
@@ -388,6 +549,7 @@ class Scan(Classification):
         super().__init__()
         self.roots = roots
         self.share = check_share(roots)
+        self.directories = 0
         self.db = db
         db.execute("CREATE TABLE IF NOT EXISTS cache (path TEXT PRIMARY KEY, sig TEXT, data TEXT)")
 
@@ -405,6 +567,7 @@ class Scan(Classification):
                 except OSError as exc:
                     self.errors.append([str(folder), str(exc)])
                     continue
+                self.directories += 1
                 for path, info in entries:
                     self.occupied.add(key(path))
                     if info is None:
@@ -556,7 +719,53 @@ def check_state(state):
         raise ValueError("Expected a private state directory accessible only by its owner")
 
 
-def reclassify(report, mobile=None):
+def infer_mobile(items):
+    # Reports store file paths under two sibling roots, even when disconnected.
+    examples = {i["root"]: Path(i["path"]) for i in items}
+    if len(examples) != 2:
+        return None
+    parent = Path(os.path.commonpath(list(examples.values())))
+    return parent / examples[0].relative_to(parent).parts[0]
+
+
+def audit_folders(items, mobile=None):
+    mobile = mobile or infer_mobile(items)
+    if mobile is None:
+        raise ValueError("Supply the original --mobile path for this report")
+    months = recorded_months(items, mobile)
+    folders = {folder: month for month, paths in months.items() for folder in paths}
+    counts = Counter()
+    actions = Counter()
+    destinations = Counter()
+    mismatches = {}
+    conflicts = 0
+    for index, item in enumerate(items):
+        if item["root"] != 0 or item["ext"] not in PHOTOS | VIDEOS:
+            continue
+        folder = Path(item["path"]).parent
+        current = next((folders[p] for p in (folder, *folder.parents) if p in folders), None)
+        month = item.get("month")
+        if current is None:
+            counts["unrecognized_folder"] += 1
+        elif not month:
+            counts["uncertain_date"] += 1
+        elif current == month:
+            counts["matches"] += 1
+        else:
+            counts["mismatches"] += 1
+            actions[item["action"]] += 1
+            conflicts += "destination conflict" in item.get("reasons", [])
+            options = months.get(month, set())
+            status = "ambiguous" if len(options) > 1 else "unique" if options else "missing"
+            destinations[status] += 1
+            mismatches[index] = dict(current=current, destination=status)
+    summary = dict(mobile_media=sum(counts.values()), placement=counts,
+                   mismatches_by_action=actions, mismatches_with_conflicts=conflicts,
+                   matching_month_folders=destinations)
+    return summary, mismatches
+
+
+def reclassify(report, mobile=None, associate=False):
     data = read_report(report)
     result = Classification()
     result.skipped.update(data["summary"]["skipped"])
@@ -567,27 +776,269 @@ def reclassify(report, mobile=None):
         if not path.is_absolute() or ".." in path.parts or item["root"] not in (0, 1):
             raise ValueError("Invalid inventory path or root")
         item.update(path=path, reasons=[])
-        if record.get("verified"):
-            item.update(verified=True, sha256=record["sha256"])
+        if record.get("sha256"):
+            item["sha256"] = record["sha256"]
+            if record.get("verified"):
+                item["verified"] = True
         result.items.append(item)
         result.occupied.add(key(path))
     if len(result.items) != data["summary"]["files"]:
         raise ValueError("Inventory count mismatch")
+    mobile = mobile or infer_mobile(result.items)
     if mobile is None:
-        # The original scanner required sibling roots. Infer them lexically, even
-        # for old reports without explicit root paths and with the NAS offline.
-        examples = {i["root"]: i["path"] for i in result.items}
-        if len(examples) != 2:
-            raise ValueError("Supply the original --mobile path for this report")
-        parent = Path(os.path.commonpath(list(examples.values())))
-        mobile = parent / examples[0].relative_to(parent).parts[0]
+        raise ValueError("Supply the original --mobile path for this report")
     result.months = recorded_months(result.items, mobile)
     result.propose()
+    if associate:
+        from photo_aae import propose_associations, saved_details
+        try:
+            result.associations = propose_associations(result, saved_details(report))
+        except (TypeError, KeyError, AttributeError) as exc:
+            raise ValueError("Incomplete or incompatible AAE diagnostic") from exc
     output = Path(tempfile.mkdtemp(prefix="offline-", dir=report.parent))
     summary = result.report(output, offline=True)
     print(json.dumps(summary, indent=2))
     print(f"Offline estimates from saved inventory. Local reports in {output}", file=sys.stderr)
     return 0
+
+
+def uncertain_dates(files):
+    causes = defaultdict(Counter)
+    extensions = Counter()
+    hints = Counter()
+    for item in files:
+        if "missing or uncertain capture month" not in item["reasons"]:
+            continue
+        ext = item["ext"]
+        extensions[ext if ext in PHOTOS | VIDEOS else "other"] += 1
+        media = "photos" if ext in PHOTOS else "videos"
+        _, reason = assess_month(item["tags"])
+        causes[media][reason or "now_resolvable"] += 1
+        name = Path(item["path"]).stem
+        if re.search(r"whatsapp|(?:^|[-_ ])wa\d{4,}\b", name, re.I):
+            hints["whatsapp_pattern"] += 1
+        date = re.search(r"(?<!\d)((?:19|20)\d\d)[._-]?(\d\d)[._-]?(\d\d)(?!\d)", name)
+        if date:
+            try:
+                dt.date(*map(int, date.groups()))
+            except ValueError:
+                continue
+            hints["calendar_date_pattern"] += 1
+    return dict(files=sum(extensions.values()), extensions=extensions,
+                causes_by_media=causes, filename_hints=hints)
+
+
+def content_status(members):
+    if len(members) < 2:
+        return "unknown"
+    hashes = {i["sha256"] for i in members if i.get("sha256")}
+    sizes = {i["size"] for i in members if "size" in i}
+    if len(sizes) > 1 or len(hashes) > 1:
+        return "different"
+    if all(i.get("verified") and i.get("sha256") for i in members):
+        return "verified_identical"
+    return "unknown"
+
+
+def capture_month_projection(files):
+    """Model one folder per recorded month, independent of current paths."""
+    groups = defaultdict(list)
+    undated = 0
+    for item in files:
+        if item["ext"] not in PHOTOS or item["action"] == "quarantine":
+            continue
+        month = item.get("month")
+        if not month:
+            undated += 1
+            continue
+        path = Path(item["path"])
+        clean = COPY.sub("", path.stem) + path.suffix
+        groups[month, key(clean)].append(item)
+
+    content = Counter()
+    timing = Counter()
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        status = content_status(group)
+        content[status] += 1
+        if status != "different":
+            continue
+        # Use only original capture tags, never filesystem or encoding times.
+        times = []
+        for item in group:
+            stamp = capture_time(item, original_only=True)
+            if stamp:
+                times.append(stamp.replace(tzinfo=None, microsecond=0))
+        if len(set(times)) > 1:
+            timing["different_clock_times"] += 1
+        elif len(times) == len(group):
+            timing["same_clock_time"] += 1
+        else:
+            timing["incomplete_original_times"] += 1
+    return dict(undated_photos_excluded=undated, colliding_targets=sum(content.values()),
+                content_by_target=content, original_times_for_different_content=timing)
+
+
+def destination_conflicts(files):
+    occupied = defaultdict(list)
+    proposals = defaultdict(list)
+    blocked = set()
+    operations = Counter()
+    for item in files:
+        occupied[key(item["path"])].append(item)
+        if item.get("destination"):
+            target = key(item["destination"])
+            proposals[target].append(item)
+            if "destination conflict" in item["reasons"]:
+                blocked.add(target)
+                same_folder = Path(item["path"]).parent == Path(item["destination"]).parent
+                operations["rename" if same_folder else "relocation"] += 1
+
+    causes = Counter()
+    content = Counter()
+    placement = Counter()
+    for target in blocked:
+        existing = occupied.get(target, [])
+        incoming = proposals[target]
+        if existing:
+            causes["occupied_and_competing" if len(incoming) > 1 else "occupied"] += 1
+        else:
+            causes["competing" if len(incoming) > 1 else "unseen_occupant"] += 1
+        members = existing + incoming
+        status = content_status(members)
+        content[status] += 1
+        if status != "different":
+            continue
+        if any(i["ext"] not in PHOTOS for i in members):
+            placement["other_media"] += 1
+        elif any(not i.get("month") for i in members):
+            placement["uncertain_month"] += 1
+        elif len({i["month"] for i in members}) == 1:
+            placement["same_month"] += 1
+        else:
+            placement["multiple_months"] += 1
+    return dict(files=sum(operations.values()), by_operation=operations, targets=len(blocked),
+                causes_by_target=causes, content_by_target=content,
+                different_content_by_month=placement,
+                photo_projection=capture_month_projection(files))
+
+
+def aae_camera_hint(path):
+    """Parse the camera number separately from the optional copy suffix."""
+    path = Path(path)
+    if path.suffix.casefold() != ".aae":
+        return None
+    stem = path.stem
+    if stem.startswith("IMG_O"):
+        stem = stem.replace("IMG_O", "IMG_", 1)
+        pattern = "prefix_O"
+    elif stem.endswith("O"):
+        stem = stem[:-1]
+        pattern = "copy_before_O" if COPY.search(stem) else "suffix_O"
+    else:
+        return None
+    base = COPY.sub("", stem)
+    if not re.fullmatch(r"IMG_[0-9]{4}", base):
+        return None
+    return pattern, key(base), key(stem)
+
+
+def masked_aae_pattern(path):
+    stem = Path(path).stem
+    prefix = "IMG_" if stem.startswith("IMG_") else ""
+    masked = "".join("#" if c.isdigit() else c if c in "Oo-_. ()" else "?"
+                     for c in stem[len(prefix):])
+    return prefix + masked[:48]
+
+
+def sidecar_candidates(files):
+    # A name is a lead for review. Never use it here to assign an edit.
+    media = defaultdict(list)
+    sidecars = []
+    for item in files:
+        if item["ext"] == "aae":
+            sidecars.append(item)
+        elif item["ext"] in PHOTOS | VIDEOS:
+            stem = COPY.sub("", companion_stem(item))
+            media[stem].append(item)
+
+    evidence = Counter()
+    multiplicity = Counter()
+    patterns = Counter()
+    unmatched_patterns = Counter()
+    copy_matches = Counter()
+    outcomes = Counter()
+    single_asset_claims = Counter()
+    affected = {}
+    sidecars_with_changes = 0
+    for sidecar in sidecars:
+        stem = companion_stem(sidecar)
+        hint = aae_camera_hint(sidecar["path"])
+        if hint:
+            pattern, base, stem = hint
+            patterns[pattern] += 1
+        else:
+            base = COPY.sub("", stem)
+        candidates = list(media.get(base, []))
+        camera = re.fullmatch(r"img_e?(\d+)", base)
+        if camera and not hint:
+            prefix = "img_" if base.startswith("img_e") else "img_e"
+            candidates.extend(media.get(prefix + camera[1], []))
+        exact = [i for i in candidates if companion_stem(i) == stem]
+        if hint and stem != base:
+            if len(exact) > 1:
+                copy_matches["multiple_files"] += 1
+            elif exact:
+                copy_matches["one_file"] += 1
+            else:
+                copy_matches["none"] += 1
+        if hint and candidates:
+            evidence[pattern] += 1
+        elif exact:
+            evidence["exact_stem"] += 1
+        elif base in media:
+            evidence["copy_suffix_only"] += 1
+        elif candidates:
+            evidence["edited_name_only"] += 1
+        else:
+            evidence["no_match"] += 1
+        if candidates:
+            multiplicity["one" if len(candidates) == 1 else "multiple"] += 1
+        if not candidates:
+            outcomes["no_match"] += 1
+            unmatched_patterns[masked_aae_pattern(sidecar["path"])] += 1
+        elif len(candidates) == 1:
+            outcomes["one_file"] += 1
+            single_asset_claims[(candidates[0]["path"],)] += 1
+        elif (len(candidates) == 2 and candidates[0].get("partner") == candidates[1]["path"]
+              and candidates[1].get("partner") == candidates[0]["path"]):
+            outcomes["one_live_photo_pair"] += 1
+            single_asset_claims[tuple(i["path"] for i in candidates)] += 1
+        else:
+            outcomes["multiple_possible_originals"] += 1
+        changed = [i for i in candidates if i["action"] in {"rename", "move", "quarantine", "reunite"}]
+        if changed:
+            sidecars_with_changes += 1
+            for item in changed:
+                affected[item["path"]] = item["action"]
+    return dict(files=len(sidecars), capital_O_patterns=patterns, candidate_outcomes=outcomes,
+                same_copy_number=copy_matches, unmatched_patterns=dict(unmatched_patterns.most_common(10)),
+                single_candidates_with_multiple_sidecars=sum(n > 1 for n in single_asset_claims.values()),
+                strongest_hint=evidence, candidate_counts=multiplicity,
+                sidecars_with_proposed_changes_to_candidates=sidecars_with_changes,
+                distinct_candidate_actions=Counter(affected.values()))
+
+
+def investigate(data):
+    files = data["files"]
+    if len(files) != data["summary"]["files"]:
+        raise ValueError("Inventory count mismatch")
+    return dict(files=len(files), offline_snapshot=data["summary"].get("offline", False),
+                review_files=sum(i["action"] == "review" for i in files),
+                uncertain_dates=uncertain_dates(files),
+                destination_conflicts=destination_conflicts(files),
+                aae=sidecar_candidates(files))
 
 
 def run(roots, state):
@@ -597,8 +1048,9 @@ def run(roots, state):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with closing(sqlite3.connect(state / "cache.sqlite")) as db:
             scan = Scan(roots, db)
-            scan.inventory()
-            print(f"Found {len(scan.items)} files. Checking metadata and duplicates.", file=sys.stderr)
+            with inventory_progress(scan):
+                scan.inventory()
+            print("Checking metadata and duplicates.", file=sys.stderr, flush=True)
             scan.inspect()
             scan.propose()
             output = Path(tempfile.mkdtemp(prefix=dt.datetime.now().strftime("%Y%m%d-%H%M%S-"),
@@ -612,6 +1064,8 @@ def run(roots, state):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mobile", type=Path, help="Mobile Backup folder")
+    parser.add_argument("--associate", action="store_true",
+                        help="Include saved AAE timing leads with --reclassify")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--other", type=Path, help="Sibling Other folder")
     mode.add_argument("--check-layout", action="store_true",
@@ -622,7 +1076,13 @@ def main():
                       help="Recompute proposals from the latest completed local inventory")
     mode.add_argument("--dashboard", action="store_true",
                       help="Build and open a private HTML review of the latest local snapshot")
+    mode.add_argument("--investigate", action="store_true",
+                      help="Summarize date, destination and AAE exceptions from the latest local snapshot")
+    mode.add_argument("--audit-folders", action="store_true",
+                      help="Compare existing mobile folders with saved capture months offline")
     args = parser.parse_args()
+    if args.associate and not args.reclassify:
+        parser.error("--associate requires --reclassify")
     if (args.other or args.check_layout) and not args.mobile:
         parser.error("--mobile is required for scans and layout checks")
     os.umask(0o077)
@@ -635,10 +1095,20 @@ def main():
             report = max(reports, key=lambda p: p.stat().st_mtime, default=None)
             if report is None:
                 raise ValueError("No local private report found")
-            if args.dashboard:
+            if args.dashboard or args.investigate or args.audit_folders:
                 from photo_dashboard import latest_snapshot, render_dashboard
                 snapshot = latest_snapshot(report)
-                output = render_dashboard(snapshot, read_report(snapshot))
+                data = read_report(snapshot)
+                if args.investigate:
+                    print(json.dumps(investigate(data), indent=2))
+                    return 0
+                mobile = args.mobile or infer_mobile(data["files"])
+                if args.audit_folders:
+                    summary, _ = audit_folders(data["files"], mobile)
+                    print(json.dumps(summary, indent=2))
+                    return 0
+                mismatches = audit_folders(data["files"], mobile)[1] if mobile else None
+                output = render_dashboard(snapshot, data, mismatches)
                 print(f"Private dashboard: {output}")
                 subprocess.run(["/usr/bin/open", str(output)], check=True)
                 return 0
@@ -646,7 +1116,7 @@ def main():
                 print(json.dumps(pair_summary(read_report(report)["files"]), indent=2))
                 return 0
             if args.reclassify:
-                return reclassify(report, args.mobile)
+                return reclassify(report, args.mobile, args.associate)
         mobile = Path(os.path.abspath(args.mobile.expanduser()))
         if args.check_layout:
             print(json.dumps(check_layout(report, mobile), indent=2))
