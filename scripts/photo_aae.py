@@ -12,6 +12,7 @@ import stat
 import sys
 import tempfile
 import zlib
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from xml.parsers.expat import ExpatError
 
 import photo_scan as scan
@@ -160,6 +161,69 @@ def chronology(edit, capture):
     return "timezone_uncertain"
 
 
+def gap_bucket(seconds):
+    for limit, label in ((60, "up_to_1m"), (300, "1_to_5m"), (3600, "5m_to_1h"),
+                         (14400, "1_to_under_4h"), (18000, "4_to_5h"), (86400, "5_to_24h")):
+        if seconds < limit or (seconds == limit and limit != 14400):
+            return label
+    return "over_24h"
+
+
+def clock_gaps(edit, capture):
+    if edit is None or capture is None:
+        return dict(basis="missing_edit" if edit is None else "missing_capture")
+    raw = edit.replace(tzinfo=None) - capture.replace(tzinfo=None)
+    gaps = dict(raw_seconds=raw.total_seconds())
+    if edit.utcoffset() is None:
+        return dict(gaps, basis="unknown_edit_zone")
+    basis = "explicit_offsets"
+    if capture.utcoffset() is None:
+        # Test one local-clock hypothesis. Never select an offset to minimize the gap.
+        try:
+            zone = ZoneInfo("America/New_York")
+        except ZoneInfoNotFoundError:
+            return dict(gaps, basis="zone_unavailable")
+        capture = capture.replace(tzinfo=zone)
+        if capture.utcoffset() != capture.replace(fold=1).utcoffset():
+            return dict(gaps, basis="dst_overlap_or_gap")
+        basis = "assumed_eastern"
+    delta = (raw - edit.utcoffset() + capture.utcoffset()).total_seconds()
+    return dict(gaps, basis=basis, adjusted_seconds=delta)
+
+
+def summarize_gaps(stats, numbered, rows):
+    exact = [row for row in rows if row["same_copy"]]
+    unique = len(exact) == 1
+    group = ("unique_copy" if unique else "multiple_copies" if len(exact) > 1
+             else "no_matching_copy" if numbered else "unnumbered")
+    report = stats.setdefault(group, dict(sidecars=0, basis=Counter(), raw_absolute=Counter(),
+                                          adjusted=Counter(), within_5m=Counter()))
+    report["sidecars"] += 1
+    for row in exact if unique else rows:
+        report["basis"][row["basis"]] += 1
+        if "raw_seconds" in row:
+            report["raw_absolute"][gap_bucket(abs(row["raw_seconds"]))] += 1
+        if "adjusted_seconds" in row:
+            seconds = row["adjusted_seconds"]
+            label = "before_capture" if seconds < 0 else gap_bucket(seconds)
+            report["adjusted"][label] += 1
+
+    # Count competing files even when the copy number singles out one candidate.
+    close = [row for row in rows if "adjusted_seconds" in row
+             and 0 <= row["adjusted_seconds"] <= 300]
+    if not rows:
+        outcome = "no_candidates"
+    elif len(close) > 1:
+        outcome = "multiple"
+    elif close:
+        outcome = "one_same_copy" if close[0]["same_copy"] else "one_other" if numbered else "one"
+    else:
+        outcome = "none"
+    if any("adjusted_seconds" not in row for row in rows):
+        outcome += "_incomplete"
+    report["within_5m"][outcome] += 1
+
+
 def compare_camera(item, edit, media, stats):
     hint = scan.aae_camera_hint(item["path"])
     if not hint:
@@ -167,11 +231,13 @@ def compare_camera(item, edit, media, stats):
     _, base, stem = hint
     rows = []
     for candidate in media.get(base, ()):
-        relation = chronology(edit, scan.capture_time(candidate))
+        capture = scan.capture_time(candidate)
+        relation = chronology(edit, capture)
         same = stem != base and scan.companion_stem(candidate) == stem
         rows.append(dict(path=candidate["path"], action=candidate["action"],
-                         relation=relation, same_copy=same))
+                         relation=relation, same_copy=same, **clock_gaps(edit, capture)))
         stats["candidate_times"][relation] += 1
+    summarize_gaps(stats.setdefault("gaps", {}), stem != base, rows)
     possible = [row for row in rows if row["relation"] != "after_edit"]
     if not rows:
         outcome = "no_candidates"

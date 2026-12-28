@@ -108,6 +108,50 @@ class AAETests(unittest.TestCase):
         self.assertNotIn("IMG_", json.dumps(summary))
         self.assertNotIn("2023", json.dumps(summary))
 
+    def test_clock_gaps_and_dst(self):
+        for month, utc_hour in [(1, 17), (7, 16)]:
+            edit = aae.edit_time(dt.datetime(2023, month, 1, utc_hour, 3))
+            local = dt.datetime(2023, month, 1, 12)
+            gaps = aae.clock_gaps(edit, local)
+            self.assertEqual(gaps["basis"], "assumed_eastern")
+            self.assertEqual(gaps["adjusted_seconds"], 180)
+            self.assertEqual(gaps["raw_seconds"], (utc_hour - 12) * 3600 + 180)
+        for local in (dt.datetime(2023, 3, 12, 2, 30), dt.datetime(2023, 11, 5, 1, 30)):
+            self.assertEqual(aae.clock_gaps(edit, local)["basis"], "dst_overlap_or_gap")
+        explicit = aae.edit_time("2023-07-01T18:04:00+02:00")
+        self.assertEqual(aae.clock_gaps(edit, explicit)["adjusted_seconds"], -60)
+        self.assertEqual(aae.clock_gaps(local, explicit)["basis"], "unknown_edit_zone")
+        self.assertEqual(aae.clock_gaps(None, explicit)["basis"], "missing_edit")
+        self.assertEqual(aae.clock_gaps(edit, None)["basis"], "missing_capture")
+
+    def test_gap_boundaries(self):
+        self.assertEqual([aae.gap_bucket(s) for s in (0, 60, 300, 3600, 14399, 14400,
+                                                      18000, 86400, 86401)],
+                         ["up_to_1m", "up_to_1m", "1_to_5m", "5m_to_1h", "1_to_under_4h",
+                          "4_to_5h", "4_to_5h", "5_to_24h", "over_24h"])
+
+    def test_gaps_count_competitors_and_missing_metadata(self):
+        for folder, copy, time in [("a", 1, "12:00:00"), ("b", 2, "12:05:00"),
+                                   ("c", 2, "12:05:01"), ("d", 3, None)]:
+            tags = {"ExifIFD:DateTimeOriginal": "2023:01:01 " + time} if time else {}
+            self.items.append(dict(path=f"{folder}/IMG_1234 ({copy}).jpg", ext="jpg",
+                                   action="rename", tags=tags))
+        for name in ("IMG_1234 (1)O", "IMG_O1234 (2)", "IMG_1234O"):
+            self.add_sidecar(name + ".aae", plistlib.dumps({
+                "adjustmentTimestamp": dt.datetime(2023, 1, 1, 17, 5)}))
+        summary, details = self.diagnose()
+        gaps = summary["timing"]["gaps"]
+        self.assertEqual(gaps["unique_copy"]["adjusted"], {"1_to_5m": 1})
+        for group in ("multiple_copies", "unnumbered"):
+            self.assertEqual(gaps[group]["adjusted"],
+                             {"1_to_5m": 1, "up_to_1m": 1, "before_capture": 1})
+        for report in gaps.values():
+            self.assertEqual(report["within_5m"], {"multiple_incomplete": 1})
+            self.assertEqual(report["sidecars"], 1)
+        self.assertNotIn("1234", json.dumps(summary))
+        self.assertNotIn("raw_seconds", json.dumps(summary))
+        self.assertEqual(details[0]["camera_candidates"][0]["adjusted_seconds"], 300)
+
     def test_offsets_and_missing_times(self):
         edit = aae.edit_time(dt.datetime(2023, 1, 1))
         self.assertEqual(aae.chronology(edit, None), "unknown_capture")

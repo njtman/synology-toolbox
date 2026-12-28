@@ -114,7 +114,13 @@ The separate `timing` section covers parsed camera sidecars with the four suppor
 - `unique_copy_times` checks sidecars with exactly one same-numbered copy before time comparisons. An `after_edit` result suggests that the copy number may be misleading.
 - `one_copy_by_edit` counts sidecars with exactly one remaining same-numbered file known to exist by edit time according to its capture metadata. Other copy numbers may remain plausible.
 
-Timing and filenames provide leads only. They never add to explicit reference counts, establish ownership, supply a capture date or change proposals. The private report retains all camera candidates, including those dated after the edit.
+Use `timing.gaps` to compare sidecars with one matching copy number, multiple matching copies, no matching copy or no number. For `unique_copy`, the histograms describe just the matching file per sidecar. In other groups they count all camera-number candidates per sidecar, so counts can exceed the sidecar total.
+
+- `raw_absolute` measures absolute clock differences before accounting for offsets. The bins are exclusive, with exactly four and five hours included in `4_to_5h`.
+- `adjusted` measures edit time minus capture time. Negative intervals appear as `before_capture`. The `basis` counts show when the diagnostic used recorded offsets or tested an Eastern time assumption for a capture with no offset. This assumption follows America/New_York daylight saving rules and may be wrong for travel or UTC video timestamps. Ambiguous or nonexistent local times, unknown edit zones and missing dates yield no adjusted interval.
+- `within_5m` counts each sidecar once across **all** candidates, including competing copy numbers. The window runs from zero to 300 seconds after capture, inclusive. An `_incomplete` suffix means at least one candidate lacked an adjusted interval.
+
+Timing and filenames provide leads only. They never add to explicit reference counts, establish ownership, supply a capture date or change proposals. The private report retains all camera candidates and their available signed time differences, including those dated after the edit.
 
 Each run writes aggregate `aae-summary.json` and sensitive `aae-private.json` under a fresh `aae-*` directory alongside the selected report. Share only the aggregate JSON from stdout. The private details map each sidecar to candidate paths and existing actions. Action counts deduplicate media referenced by several sidecars. Check the status and payload counts for gaps. Exit 1 indicates one or more unreadable, changed, oversized (over 8 MiB) or invalid sidecars. A changed mount stops the run.
 
