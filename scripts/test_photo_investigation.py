@@ -1,0 +1,89 @@
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import photo_scan as scanner
+
+
+def item(name, action="review", **extra):
+    return {"path": "/secret/" + name, "ext": name.split(".")[-1].lower(),
+            "size": 1, "action": action, "tags": {}, "reasons": [], **extra}
+
+
+class InvestigationTests(unittest.TestCase):
+    def test_conflict_targets(self):
+        def blocked(name, target, **kwargs):
+            return item(name, destination="/secret/" + target,
+                        reasons=["destination conflict"], **kwargs)
+
+        same = dict(verified=True, sha256="digest")
+        files = [
+            item("a.jpg", "keep", **same),
+            blocked("a (1).jpg", "A.jpg", **same),
+            blocked("b (1).jpg", "b.jpg"),
+            blocked("other/b (2).jpg", "b.jpg", size=2),
+            item("c.jpg", "keep"),
+            blocked("c (1).jpg", "c.jpg"),
+            blocked("c (2).jpg", "c.jpg"),
+        ]
+        result = scanner.destination_conflicts(files)
+        self.assertEqual(result["files"], 5)
+        self.assertEqual(result["by_operation"], {"rename": 4, "relocation": 1})
+        self.assertEqual(result["targets"], 3)
+        self.assertEqual(result["causes_by_target"],
+                         {"occupied": 1, "competing": 1, "occupied_and_competing": 1})
+        self.assertEqual(result["content_by_target"],
+                         {"verified_identical": 1, "different": 1, "unknown": 1})
+
+    def test_aae_candidate_counts(self):
+        files = [item("1/IMG_0001.jpg", "rename"), item("2/IMG_0001.jpg", "keep"),
+                 item("IMG_0001.aae"), item("IMG_0001 (2).AAE"), item("IMG_E0001.aae"),
+                 item("unknown.aae"), item("standalone.jpg.aae"), item("standalone.jpg", "move")]
+        result = scanner.sidecar_candidates(files)
+        self.assertEqual(result["strongest_hint"],
+                         {"exact_stem": 2, "copy_suffix_only": 1, "edited_name_only": 1, "no_match": 1})
+        self.assertEqual(result["candidate_counts"], {"multiple": 3, "one": 1})
+        self.assertEqual(result["sidecars_with_proposed_changes_to_candidates"], 4)
+        self.assertEqual(result["distinct_candidate_actions"], {"rename": 1, "move": 1})
+
+    def test_offline_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            state = home / "Library/Application Support/SynologyPhotoScan"
+            state.mkdir(mode=0o700, parents=True)
+            report = state / "scan/offline-test/private.json"
+            report.parent.mkdir(parents=True)
+            scan = report.parents[1] / "private.json"
+            scan.write_text("{}")
+            os.utime(scan, (1, 1))
+            files = [
+                item("IMG-20230102-WA0001.jpg", tags={"Apple:ContentIdentifier": "private-id"}),
+                item("file.mov", tags={"QuickTime:CreateDate": "2023:03:01 00:00:00"}),
+                item("invalid.jpg", tags={"ExifIFD:CreateDate": "0000:00:00 00:00:00"}),
+                item("other.jpg", tags={"ExifIFD:CreateDate": "2023:03:12 09:00:00",
+                                        "ExifIFD:DateTimeOriginal": "2023:04:17 09:00:00"}),
+            ]
+            for file in files:
+                file["reasons"] = ["missing or uncertain capture month"]
+            original = json.dumps(dict(files=files, summary=dict(complete=True, offline=True, files=4)))
+            report.write_text(original)
+            with patch.object(Path, "home", return_value=home), \
+                    patch.object(scanner.sys, "argv", ["photo_scan.py", "--investigate"]), \
+                    patch.object(scanner.os, "umask"), \
+                    patch.object(scanner, "check_share", side_effect=AssertionError), \
+                    patch.object(scanner.subprocess, "run", side_effect=AssertionError), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(scanner.main(), 0)
+            self.assertEqual(report.read_text(), original)
+            for private in ("secret", "IMG-", "2023", "private-id", "other.jpg"):
+                self.assertNotIn(private, output.getvalue())
+            result = json.loads(output.getvalue())["uncertain_dates"]
+            self.assertEqual(result["causes_by_media"]["photos"],
+                             {"no_usable_tags": 1, "invalid_date": 1, "conflicting_months": 1})
+            self.assertEqual(result["causes_by_media"]["videos"], {"timezone_boundary": 1})
+            self.assertEqual(result["filename_hints"], {"calendar_date_pattern": 1, "whatsapp_pattern": 1})

@@ -58,6 +58,18 @@ This uses the newest local scan's saved metadata and byte comparison results. It
 
 Offline estimates cannot see empty folders, skipped entries or changes since the scan. Recheck the mounted archive before acting on any proposal.
 
+### Investigate exceptions offline
+
+```sh
+python3 scripts/photo_scan.py --investigate
+```
+
+This reads the same local snapshot as the dashboard and prints aggregate counts. It uses the original classifications, including items deferred in the browser. No paths, dates or identifiers appear in the output.
+
+- **Uncertain dates** groups held files by extension and the first reason the scanner could not assign a month. WhatsApp-style names and calendar patterns can overlap. They are clues only.
+- **Destination conflicts** counts blocked files and distinct target paths separately. An occupied target already exists in the inventory. Competing proposals point at the same path. Content stays unknown when saved evidence is insufficient.
+- **AAE** counts exact names, copy suffix variants and possible edited names such as `IMG_E1234`. Multiple candidates may include a Live Photo pair or unrelated files. The action counts include each candidate path once. The report contains no AAE contents, so these matches cannot establish which file owns an edit.
+
 ### Review proposals in your browser
 
 ```sh

@@ -213,7 +213,8 @@ def recorded_months(items, mobile):
     return months
 
 
-def capture_month(tags):
+def assess_month(tags):
+    """Return the capture month and the first reason that prevented assignment."""
     months = set()
     for name, raw in tags.items():
         if name.split(":")[-1] not in {"DateTimeOriginal", "CreationDate", "CreateDate"}:
@@ -224,15 +225,23 @@ def capture_month(tags):
         try:
             date = dt.datetime.strptime(value[:19], "%Y:%m:%d %H:%M:%S")
         except ValueError:
-            return None
+            return None, "invalid_date"
         if date.year < 1900 or date.year > dt.date.today().year + 1:
-            return None
+            return None, "invalid_date"
         if name.startswith("QuickTime:") and not re.search(r"(Z|[+-]\d\d:?\d\d)$", value):
             # A UTC container timestamp may fall in a different local month.
             if (date - dt.timedelta(hours=12)).month != (date + dt.timedelta(hours=14)).month:
-                return None
+                return None, "timezone_boundary"
         months.add(date.strftime("%Y/%m"))
-    return months.pop() if len(months) == 1 else None
+    if not months:
+        return None, "no_usable_tags"
+    if len(months) > 1:
+        return None, "conflicting_months"
+    return months.pop(), None
+
+
+def capture_month(tags):
+    return assess_month(tags)[0]
 
 
 def capture_time(item):
@@ -253,7 +262,7 @@ def capture_time(item):
 
 
 def companion_stem(item):
-    stem = item["path"].stem
+    stem = Path(item["path"]).stem
     if item["ext"] in SIDECARS and Path(stem).suffix[1:].lower() in PHOTOS | VIDEOS:
         stem = Path(stem).stem
     return key(stem)
@@ -669,6 +678,125 @@ def reclassify(report, mobile=None):
     return 0
 
 
+def uncertain_dates(files):
+    causes = defaultdict(Counter)
+    extensions = Counter()
+    hints = Counter()
+    for item in files:
+        if "missing or uncertain capture month" not in item["reasons"]:
+            continue
+        ext = item["ext"]
+        extensions[ext if ext in PHOTOS | VIDEOS else "other"] += 1
+        media = "photos" if ext in PHOTOS else "videos"
+        _, reason = assess_month(item["tags"])
+        causes[media][reason or "now_resolvable"] += 1
+        name = Path(item["path"]).stem
+        if re.search(r"whatsapp|(?:^|[-_ ])wa\d{4,}\b", name, re.I):
+            hints["whatsapp_pattern"] += 1
+        date = re.search(r"(?<!\d)((?:19|20)\d\d)[._-]?(\d\d)[._-]?(\d\d)(?!\d)", name)
+        if date:
+            try:
+                dt.date(*map(int, date.groups()))
+            except ValueError:
+                continue
+            hints["calendar_date_pattern"] += 1
+    return dict(files=sum(extensions.values()), extensions=extensions,
+                causes_by_media=causes, filename_hints=hints)
+
+
+def destination_conflicts(files):
+    occupied = defaultdict(list)
+    proposals = defaultdict(list)
+    blocked = set()
+    operations = Counter()
+    for item in files:
+        occupied[key(item["path"])].append(item)
+        if item.get("destination"):
+            target = key(item["destination"])
+            proposals[target].append(item)
+            if "destination conflict" in item["reasons"]:
+                blocked.add(target)
+                same_folder = Path(item["path"]).parent == Path(item["destination"]).parent
+                operations["rename" if same_folder else "relocation"] += 1
+
+    causes = Counter()
+    content = Counter()
+    for target in blocked:
+        existing = occupied.get(target, [])
+        incoming = proposals[target]
+        if existing:
+            causes["occupied_and_competing" if len(incoming) > 1 else "occupied"] += 1
+        else:
+            causes["competing" if len(incoming) > 1 else "unseen_occupant"] += 1
+        members = existing + incoming
+        if len(members) < 2:
+            content["unknown"] += 1
+        elif len({i["size"] for i in members}) > 1 or len({
+                i["sha256"] for i in members if i.get("sha256")}) > 1:
+            content["different"] += 1
+        elif all(i.get("verified") and i.get("sha256") for i in members):
+            content["verified_identical"] += 1
+        else:
+            content["unknown"] += 1
+    return dict(files=sum(operations.values()), by_operation=operations, targets=len(blocked),
+                causes_by_target=causes, content_by_target=content)
+
+
+def sidecar_candidates(files):
+    # A name is a lead for review. Never use it here to assign an edit.
+    media = defaultdict(list)
+    sidecars = []
+    for item in files:
+        if item["ext"] == "aae":
+            sidecars.append(item)
+        elif item["ext"] in PHOTOS | VIDEOS:
+            stem = COPY.sub("", companion_stem(item))
+            media[stem].append(item)
+
+    evidence = Counter()
+    multiplicity = Counter()
+    affected = {}
+    sidecars_with_changes = 0
+    for sidecar in sidecars:
+        stem = companion_stem(sidecar)
+        base = COPY.sub("", stem)
+        candidates = list(media.get(base, []))
+        camera = re.fullmatch(r"img_e?(\d+)", base)
+        if camera:
+            prefix = "img_" if base.startswith("img_e") else "img_e"
+            candidates.extend(media.get(prefix + camera[1], []))
+        exact = [i for i in candidates if companion_stem(i) == stem]
+        if exact:
+            evidence["exact_stem"] += 1
+        elif base in media:
+            evidence["copy_suffix_only"] += 1
+        elif candidates:
+            evidence["edited_name_only"] += 1
+        else:
+            evidence["no_match"] += 1
+        if candidates:
+            multiplicity["one" if len(candidates) == 1 else "multiple"] += 1
+        changed = [i for i in candidates if i["action"] in {"rename", "move", "quarantine", "reunite"}]
+        if changed:
+            sidecars_with_changes += 1
+            for item in changed:
+                affected[item["path"]] = item["action"]
+    return dict(files=len(sidecars), strongest_hint=evidence, candidate_counts=multiplicity,
+                sidecars_with_proposed_changes_to_candidates=sidecars_with_changes,
+                distinct_candidate_actions=Counter(affected.values()))
+
+
+def investigate(data):
+    files = data["files"]
+    if len(files) != data["summary"]["files"]:
+        raise ValueError("Inventory count mismatch")
+    return dict(files=len(files), offline_snapshot=data["summary"].get("offline", False),
+                review_files=sum(i["action"] == "review" for i in files),
+                uncertain_dates=uncertain_dates(files),
+                destination_conflicts=destination_conflicts(files),
+                aae=sidecar_candidates(files))
+
+
 def run(roots, state):
     check_share(roots)
     check_state(state)
@@ -702,6 +830,8 @@ def main():
                       help="Recompute proposals from the latest completed local inventory")
     mode.add_argument("--dashboard", action="store_true",
                       help="Build and open a private HTML review of the latest local snapshot")
+    mode.add_argument("--investigate", action="store_true",
+                      help="Summarize date, destination and AAE exceptions from the latest local snapshot")
     args = parser.parse_args()
     if (args.other or args.check_layout) and not args.mobile:
         parser.error("--mobile is required for scans and layout checks")
@@ -715,10 +845,14 @@ def main():
             report = max(reports, key=lambda p: p.stat().st_mtime, default=None)
             if report is None:
                 raise ValueError("No local private report found")
-            if args.dashboard:
+            if args.dashboard or args.investigate:
                 from photo_dashboard import latest_snapshot, render_dashboard
                 snapshot = latest_snapshot(report)
-                output = render_dashboard(snapshot, read_report(snapshot))
+                data = read_report(snapshot)
+                if args.investigate:
+                    print(json.dumps(investigate(data), indent=2))
+                    return 0
+                output = render_dashboard(snapshot, data)
                 print(f"Private dashboard: {output}")
                 subprocess.run(["/usr/bin/open", str(output)], check=True)
                 return 0
