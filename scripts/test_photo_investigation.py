@@ -98,6 +98,28 @@ class InvestigationTests(unittest.TestCase):
         self.assertEqual(result["sidecars_with_proposed_changes_to_candidates"], 4)
         self.assertEqual(result["distinct_candidate_actions"], {"rename": 1, "move": 1})
 
+    def test_capital_o_is_removed_only_from_camera_sidecars(self):
+        files = [item("IMG_O0851.aae"), item("IMG_0851O.AAE"), item("IMG_0851 (2).HEIC", "rename"),
+                 item("IMG_851.jpg"), item("IMG_08510.jpg"), item("IMG_O0851.jpg")]
+        original = json.dumps(files)
+        result = scanner.sidecar_candidates(files)
+        self.assertEqual(result["capital_O_patterns"], {"prefix_O": 1, "suffix_O": 1})
+        self.assertEqual(result["candidate_outcomes"], {"one_file": 2})
+        self.assertEqual(result["single_candidates_with_multiple_sidecars"], 1)
+        self.assertEqual(result["distinct_candidate_actions"], {"rename": 1})
+        self.assertEqual(json.dumps(files), original)
+        for name in ("IMG_o0851.aae", "IMG_00851.aae", "IMG_08510.aae", "IMG_08O51.aae",
+                     "IMG_O0851O.aae", "IMG_0851O.jpg", "OTHER_0851O.aae"):
+            self.assertIsNone(scanner.aae_camera_hint(name))
+
+    def test_capital_o_reused_names_and_pairs(self):
+        files = [item("IMG_O0123.aae"), item("year1/IMG_0123.jpg"), item("year2/IMG_0123 (1).jpg"),
+                 item("IMG_0456O (2).AAE"), item("IMG_0456.heic", partner="/secret/IMG_0456.mov"),
+                 item("IMG_0456.mov", partner="/secret/IMG_0456.heic"), item("IMG_0001O.aae")]
+        result = scanner.sidecar_candidates(files)
+        self.assertEqual(result["candidate_outcomes"], {
+            "multiple_possible_originals": 1, "one_live_photo_pair": 1, "no_match": 1})
+
     def test_offline_command(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp).resolve()

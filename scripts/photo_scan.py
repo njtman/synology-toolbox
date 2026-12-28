@@ -915,6 +915,20 @@ def destination_conflicts(files):
                 photo_projection=capture_month_projection(files))
 
 
+def aae_camera_hint(path):
+    """Remove one uppercase O only in the two observed AAE camera patterns."""
+    path = Path(path)
+    if path.suffix.casefold() != ".aae":
+        return None
+    stem = COPY.sub("", path.stem)
+    match = re.fullmatch(r"IMG_(?:O([0-9]{4})|([0-9]{4})O)", stem)
+    if not match:
+        return None
+    if match[1]:
+        return "prefix_O", "img_" + match[1]
+    return "suffix_O", "img_" + match[2]
+
+
 def sidecar_candidates(files):
     # A name is a lead for review. Never use it here to assign an edit.
     media = defaultdict(list)
@@ -928,18 +942,28 @@ def sidecar_candidates(files):
 
     evidence = Counter()
     multiplicity = Counter()
+    patterns = Counter()
+    outcomes = Counter()
+    single_asset_claims = Counter()
     affected = {}
     sidecars_with_changes = 0
     for sidecar in sidecars:
         stem = companion_stem(sidecar)
-        base = COPY.sub("", stem)
+        hint = aae_camera_hint(sidecar["path"])
+        if hint:
+            pattern, base = hint
+            patterns[pattern] += 1
+        else:
+            base = COPY.sub("", stem)
         candidates = list(media.get(base, []))
         camera = re.fullmatch(r"img_e?(\d+)", base)
-        if camera:
+        if camera and not hint:
             prefix = "img_" if base.startswith("img_e") else "img_e"
             candidates.extend(media.get(prefix + camera[1], []))
         exact = [i for i in candidates if companion_stem(i) == stem]
-        if exact:
+        if hint and candidates:
+            evidence[pattern] += 1
+        elif exact:
             evidence["exact_stem"] += 1
         elif base in media:
             evidence["copy_suffix_only"] += 1
@@ -949,12 +973,25 @@ def sidecar_candidates(files):
             evidence["no_match"] += 1
         if candidates:
             multiplicity["one" if len(candidates) == 1 else "multiple"] += 1
+        if not candidates:
+            outcomes["no_match"] += 1
+        elif len(candidates) == 1:
+            outcomes["one_file"] += 1
+            single_asset_claims[(candidates[0]["path"],)] += 1
+        elif (len(candidates) == 2 and candidates[0].get("partner") == candidates[1]["path"]
+              and candidates[1].get("partner") == candidates[0]["path"]):
+            outcomes["one_live_photo_pair"] += 1
+            single_asset_claims[tuple(i["path"] for i in candidates)] += 1
+        else:
+            outcomes["multiple_possible_originals"] += 1
         changed = [i for i in candidates if i["action"] in {"rename", "move", "quarantine", "reunite"}]
         if changed:
             sidecars_with_changes += 1
             for item in changed:
                 affected[item["path"]] = item["action"]
-    return dict(files=len(sidecars), strongest_hint=evidence, candidate_counts=multiplicity,
+    return dict(files=len(sidecars), capital_O_patterns=patterns, candidate_outcomes=outcomes,
+                single_candidates_with_multiple_sidecars=sum(n > 1 for n in single_asset_claims.values()),
+                strongest_hint=evidence, candidate_counts=multiplicity,
                 sidecars_with_proposed_changes_to_candidates=sidecars_with_changes,
                 distinct_candidate_actions=Counter(affected.values()))
 

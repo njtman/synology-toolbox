@@ -44,6 +44,9 @@ def decode_payload(value):
 
 
 def filename_pattern(item):
+    hint = scan.aae_camera_hint(item["path"])
+    if hint:
+        return hint[0]
     stem = scan.COPY.sub("", scan.companion_stem(item))
     if re.fullmatch(r"img_e?\d+", stem):
         return "camera_number"
