@@ -28,6 +28,15 @@ python3 scripts/photo_pilot.py diagnose "/Volumes/Example/SynologyPilotTest-0123
 
 This read-only command checks the volume's exclusive rename capability and the presence of the three expected test names. It does not read file contents, open the journal or create another folder. An unsupported result blocks this route. An unknown flag means macOS did not provide a definitive answer. Even a supported flag requires a successful disposable probe. A failed probe alone requires no archive rollback.
 
+### Optional NAS-local compatibility check after a failed Mac probe
+
+This independent check tests [Linux RENAME_NOREPLACE](https://man7.org/linux/man-pages/man2/rename.2.html) in a newly created folder under the task user's home. It requires Python 3 with ctypes and a non-root account. It never opens the archive or grants the Mac pilot permission to proceed. A successful result only establishes that a future NAS-local implementation may be feasible.
+
+1. Review [the complete disposable script](scripts/photo_nas_probe.sh). On the Mac, copy it with `pbcopy < scripts/photo_nas_probe.sh`.
+2. In DSM Control Panel → [Task Scheduler](https://kb.synology.com/en-global/DSM/help/DSM/AdminCenter/system_taskscheduler?version=7), create a scheduled user-defined script. Choose the account that owns the home share, leave **Enabled** unchecked and paste the clipboard contents into the user-defined script field under Task Settings. Keep the task disabled to avoid repeat runs.
+3. Run the task manually once. In File Station, inspect `home/SynologyNativeTest-…/result.json`. The two disposable files remain in that folder with the result. If no result appears, inspect the task output for a startup or permissions error. Never retry as root.
+4. Stop here if the Mac probe failed, even if the native test succeeded. The following steps are for mounts that passed the Mac probe.
+
 ## 3. Scan and prepare
 
 ```sh
