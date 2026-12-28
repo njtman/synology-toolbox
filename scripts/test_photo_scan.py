@@ -94,6 +94,49 @@ class ScannerTests(unittest.TestCase):
         self.assertIn(0, [json.loads(p.read_text())["verified_duplicate_groups"]
                           for p in self.state.glob("*/summary.json")])
 
+    def test_verified_numbered_copies_choose_one_keeper_online_and_offline(self):
+        for n in (10, 2, 3):
+            (self.month / f"photo ({n}).jpg").write_bytes(b"identical")
+        with patch.object(scanner, "metadata", lambda batch: {str(i["path"]): {} for i in batch}):
+            self.assertEqual(self.scan(), 0)
+        report = next(self.state.glob("*/private.json"))
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            scanner.reclassify(report, self.mobile)
+        for path in (report, next(report.parent.glob("offline-*/private.json"))):
+            data = json.loads(path.read_text())
+            self.assertEqual(data["summary"]["resolved_numbered_groups"], 1)
+            self.assertEqual(data["summary"]["counts"], {"rename": 1, "quarantine": 2})
+            keeper = str(self.month / "photo (2).jpg")
+            for item in data["files"]:
+                self.assertTrue(item["verified"])
+                if item["path"] == keeper:
+                    self.assertEqual(item["destination"], str(self.month / "photo.jpg"))
+                else:
+                    self.assertEqual(item["retained"], keeper)
+                    self.assertNotIn("destination", item)
+
+    def test_numbered_tie_blockers(self):
+        for blocker in ("occupied", "other proposal", "sidecar", "different folders"):
+            with self.subTest(blocker=blocker):
+                plan = scanner.Classification()
+                for n in (1, 2):
+                    folder = self.month
+                    if blocker == "different folders" and n == 2:
+                        folder = self.mobile / "2024/01"
+                    plan.items.append(dict(path=folder / f"photo ({n}).jpg", root=0,
+                                           ext="jpg", tags={}, reasons=[], verified=True, sha256="match"))
+                if blocker == "occupied":
+                    plan.occupied.add(scanner.key(self.month / "PHOTO.jpg"))
+                elif blocker == "other proposal":
+                    plan.items.append(dict(path=self.month / "photo (3).jpg", root=0,
+                                           ext="jpg", tags={}, reasons=[]))
+                elif blocker == "sidecar":
+                    plan.items.append(dict(path=self.month / "photo (1).aae", root=0,
+                                           ext="aae", tags={}, reasons=[]))
+                plan.propose()
+                self.assertEqual(plan.resolved_numbered_groups, 0)
+                self.assertTrue(all(i["action"] == "review" for i in plan.items))
+
     def test_decisions(self):
         files = [self.month / "A.jpg", self.month / "a (1).jpg", self.month / "solo (2).jpg",
                  self.month / "pair.jpg", self.other / "movie.mov", self.other / "chat.jpg",

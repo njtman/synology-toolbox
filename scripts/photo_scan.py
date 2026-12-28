@@ -23,7 +23,7 @@ PHOTOS = set("jpg jpeg heic heif png webp gif tiff tif dng avif bmp cr2 cr3 nef 
 VIDEOS = set("mov mp4 m4v avi mpg mpeg mts m2ts 3gp mkv wmv webm".split())
 SIDECARS = {"aae", "xmp"}
 SKIP = {"@eadir", "#recycle", "#snapshot", ".snapshot", "@tmp"}
-COPY = re.compile(r" \([1-9][0-9]*\)$")
+COPY = re.compile(r" \(([1-9][0-9]*)\)$")
 BLOCK = 1024 * 1024
 TRANSIENT = {errno.EIO, errno.ETIMEDOUT, errno.ECONNRESET, errno.ENOTCONN,
              errno.ESTALE, errno.EHOSTUNREACH, errno.ENETDOWN}
@@ -305,6 +305,34 @@ def check_companions(group, identified):
                 hold([photo, movie], "matching name and capture time")
 
 
+def resolve_numbered_copies(group, targets, occupied):
+    """Break a keeper tie only when the entire group owns one free target."""
+    destination = group[0].get("destination")
+    if not destination or key(destination) in occupied:
+        return False
+    contenders = targets[key(destination)]
+    if len(contenders) != len(group):
+        return False
+    folder = group[0]["path"].parent
+    numbered = {}
+    for item in group:
+        suffix = COPY.search(item["path"].stem)
+        if (item["reasons"] or item["path"].parent != folder or not suffix
+                or item.get("destination") != destination or COPY.search(destination.stem)):
+            return False
+        number = int(suffix[1])
+        if number in numbered:
+            return False
+        numbered[number] = item
+    keeper = numbered[min(numbered)]
+    contenders[:] = [keeper]
+    for item in group:
+        if item is not keeper:
+            item.pop("destination")
+            item.update(action="quarantine", retained=keeper["path"])
+    return True
+
+
 class Classification:
     def __init__(self):
         self.items = []
@@ -345,6 +373,7 @@ class Classification:
                 hold(group, "identifier " + kind)
         for group in names.values():
             check_companions(group, identified)
+        tied_groups = []
         for group in duplicates.values():
             def rank(item):
                 path = item["path"]
@@ -353,9 +382,12 @@ class Classification:
 
             ordered = sorted(group, key=rank, reverse=True)
             keeper = ordered[0]
-            if any(i["reasons"] or "partner" in i or i.get("still_image_time")
-                   for i in group) or rank(keeper) == rank(ordered[1]):
+            if len(group) < 2 or any(i["reasons"] or "partner" in i or i.get("still_image_time")
+                                     for i in group):
                 hold(group, "review duplicate group")
+                continue
+            if rank(keeper) == rank(ordered[1]):
+                tied_groups.append(group)
                 continue
             for item in ordered[1:]:
                 item.update(action="quarantine", retained=keeper["path"])
@@ -385,6 +417,12 @@ class Classification:
                 item["destination"] = target
                 targets[key(target)].append(item)
                 item["action"] = "rename" if folder == path.parent else "move"
+        self.resolved_numbered_groups = 0
+        for group in tied_groups:
+            if resolve_numbered_copies(group, targets, self.occupied):
+                self.resolved_numbered_groups += 1
+            else:
+                hold(group, "review duplicate group")
         for name, group in targets.items():
             if name in self.occupied or len(group) > 1:
                 for item in group:
@@ -429,6 +467,7 @@ class Classification:
                 root = "other" if item["root"] else "mobile"
                 reasons[root].update(set(item["reasons"]) if not self.errors else ["incomplete scan"])
         summary = dict(complete=not self.errors, errors=len(self.errors), files=len(self.items),
+                       resolved_numbered_groups=self.resolved_numbered_groups,
                        offline=offline, review_reasons=reasons, pairs=self.pairs,
                        layout=layout_summary(self.items, self.months),
                        counts=counts, bytes_by_action=sizes, skipped=self.skipped,

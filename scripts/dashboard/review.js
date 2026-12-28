@@ -390,7 +390,11 @@ function inspect(file) {
   if (file.group) {
     add(details, "h3", "Verified duplicates · Group " + file.group);
     for (const copy of groups.get(file.group)) {
-      const label = keepers.has(copy.path) ? "Retained copy" : labels[copy.action];
+      let label = labels[copy.action];
+      if (keepers.has(copy.path)) {
+        label = "Retained copy";
+        if (copy.destination && copy.action !== "review") label += " → " + copy.destination;
+      }
       linked(copy.path, label + (copy === file ? " · Selected" : ""));
     }
   }

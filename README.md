@@ -58,6 +58,8 @@ This uses the newest local scan's saved metadata and byte comparison results. It
 
 Offline estimates cannot see empty folders, skipped entries or changes since the scan. Recheck the mounted archive before acting on any proposal.
 
+For verified, byte-identical numbered copies in one directory competing for the same free clean name, the lowest numeric suffix wins the tie. For example, the scanner proposes renaming `photo (1).jpg` to `photo.jpg` and quarantining `photo (2).jpg`. The summary counts these groups under `resolved_numbered_groups`. Companions, unrelated competing proposals and occupied targets still block this tie-breaker.
+
 ### Investigate exceptions offline
 
 ```sh
