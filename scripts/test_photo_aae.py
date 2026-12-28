@@ -152,6 +152,34 @@ class AAETests(unittest.TestCase):
         self.assertNotIn("raw_seconds", json.dumps(summary))
         self.assertEqual(details[0]["camera_candidates"][0]["adjusted_seconds"], 300)
 
+    def test_offline_offsets(self):
+        state = self.base / "Library/Application Support/SynologyPhotoScan"
+        folder = state / "scan/aae-example"
+        folder.mkdir(parents=True)
+        (folder.parent / "private.json").write_text("{}")
+        rows = [dict(same_copy=True, basis="assumed_eastern", raw_seconds=14422,
+                     adjusted_seconds=-3578), dict(same_copy=False, basis="missing_capture")]
+        entries = [dict(status="parsed", path="IMG_1111 (2)O.aae", camera_candidates=rows),
+                   dict(status="parsed", path="IMG_O1111.aae", camera_candidates=[rows[1]])]
+        (folder / "aae-private.json").write_text(json.dumps(entries))
+        with patch.object(Path, "home", return_value=self.base), \
+                patch.object(aae.sys, "argv", ["photo_aae.py", "--offsets"]), \
+                patch.object(aae.scan, "check_state"), \
+                patch.object(aae.scan, "check_share", side_effect=AssertionError), \
+                patch.object(aae, "read_sidecar", side_effect=AssertionError), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(aae.main(), 0)
+        report = json.loads(out.getvalue())
+        self.assertEqual(report["unique_copy"]["adjusted_negative"], {"-01:00": 1})
+        self.assertEqual(report["unique_copy"]["raw"], {"+04:00": 1})
+        self.assertEqual(report["other_sidecars"]["unavailable"], 1)
+        self.assertNotIn("1111", out.getvalue())
+        self.assertNotIn("14422", out.getvalue())
+
+    def test_signed_bins(self):
+        self.assertEqual([aae.signed_bin(s) for s in (-86401, -1800, -60, 61, 900, 86401)],
+                         ["below_-24h", "-00:30", "+00:00", "off_grid", "+00:15", "above_24h"])
+
     def test_offsets_and_missing_times(self):
         edit = aae.edit_time(dt.datetime(2023, 1, 1))
         self.assertEqual(aae.chronology(edit, None), "unknown_capture")

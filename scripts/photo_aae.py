@@ -387,13 +387,69 @@ def diagnose(items, roots, device, verify, *, progress=False):
     return summary, details
 
 
-def inspect_inventory(roots, state):
+def inventory_source(state):
     scan.check_state(state)
     reports = [p for p in state.glob("*/private.json")
                if not p.parent.is_symlink() and not p.is_symlink()]
     if not reports:
         raise ValueError("No saved inventory")
-    source = latest_snapshot(max(reports, key=lambda p: p.stat().st_mtime_ns))
+    return latest_snapshot(max(reports, key=lambda p: p.stat().st_mtime_ns))
+
+
+def signed_bin(seconds):
+    if abs(seconds) > 86400:
+        return "below_-24h" if seconds < 0 else "above_24h"
+    minutes = round(seconds / 900) * 15
+    if abs(seconds - minutes * 60) > 60:
+        return "off_grid"
+    hours, mins = divmod(abs(minutes), 60)
+    return f"{'-' if minutes < 0 else '+'}{hours:02}:{mins:02}"
+
+
+def offset_summary(details):
+    groups = {}
+    for item in details:
+        if item["status"] != "parsed" or not scan.aae_camera_hint(item["path"]):
+            continue
+        rows = item["camera_candidates"]
+        exact = [row for row in rows if row["same_copy"]]
+        unique = len(exact) == 1
+        group = "unique_copy" if unique else "other_sidecars"
+        counts = groups.setdefault(group, dict(sidecars=0, unavailable=0,
+                                              raw=Counter(), adjusted_negative=Counter(),
+                                              adjusted_nonnegative=Counter()))
+        counts["sidecars"] += 1
+        for row in exact if unique else rows:
+            if "basis" not in row:
+                raise ValueError("This diagnostic predates saved clock gaps")
+            if "raw_seconds" in row:
+                counts["raw"][signed_bin(row["raw_seconds"])] += 1
+            if "adjusted_seconds" not in row:
+                counts["unavailable"] += 1
+                continue
+            delta = row["adjusted_seconds"]
+            field = "adjusted_negative" if delta < 0 else "adjusted_nonnegative"
+            counts[field][signed_bin(delta)] += 1
+    return dict(offline=True, sidecars=len(details), **groups)
+
+
+def offline_offsets(state):
+    source = inventory_source(state)
+    reports = []
+    for folder in source.parent.glob("aae-*"):
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        report = folder / "aae-private.json"
+        if not report.is_symlink() and report.is_file():
+            reports.append(report)
+    if not reports:
+        raise ValueError("No AAE diagnostic alongside the latest inventory")
+    latest = max(reports, key=lambda p: p.stat().st_mtime_ns)
+    return offset_summary(json.loads(latest.read_text()))
+
+
+def inspect_inventory(roots, state):
+    source = inventory_source(state)
     data = scan.read_report(source)
     items = data["files"]
     if len(items) != data["summary"]["files"]:
@@ -446,10 +502,15 @@ def demo():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--demo", action="store_true", help="Run only generated examples")
+    parser.add_argument("--offsets", action="store_true", help="Analyze saved AAE clock gaps offline")
     parser.add_argument("--mobile", type=Path, help="Original mounted mobile folder")
     parser.add_argument("--other", type=Path, help="Original mounted Other folder")
     args = parser.parse_args()
-    if args.demo:
+    if args.offsets:
+        if args.demo or args.mobile or args.other:
+            parser.error("--offsets runs alone without archive paths")
+        summary = offline_offsets(Path.home() / "Library/Application Support/SynologyPhotoScan")
+    elif args.demo:
         if args.mobile or args.other:
             parser.error("--demo takes no archive paths")
         summary = demo()
@@ -460,7 +521,7 @@ def main():
         state = Path.home() / "Library/Application Support/SynologyPhotoScan"
         summary = inspect_inventory(roots, state)
     print(json.dumps(summary, indent=2))
-    if not args.demo and summary["status"].get("parsed", 0) != summary["sidecars"]:
+    if not (args.demo or args.offsets) and summary["status"].get("parsed", 0) != summary["sidecars"]:
         return 1
     return 0
 
