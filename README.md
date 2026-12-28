@@ -86,6 +86,26 @@ This reads the same local snapshot as the dashboard and prints aggregate counts.
 - **Photo projection** models one destination per capture year/month and clean filename, across both roots. It excludes undated photos and proposed quarantine copies. This hypothetical grouping can reveal new collisions and split existing ones. For groups with differing bytes it compares recorded original clock times to the second. Neither equal nor differing timestamps establish visual identity.
 - **AAE** counts exact names, copy suffix variants and possible edited names such as `IMG_E1234`. Multiple candidates may include a Live Photo pair or unrelated files. The action counts include each candidate path once. The report contains no AAE contents, so these matches cannot establish which file owns an edit.
 
+### Inspect AAE metadata
+
+Run the [AAE diagnostic](scripts/photo_aae.py) on five temporary examples, including a deliberately malformed file.
+
+```sh
+python3 scripts/photo_aae.py --demo
+```
+
+For an archive check after backup, use the same two paths as the original scan. This mode reads the latest saved inventory locally and opens only its listed AAE sidecars on the mounted share. Use absolute paths and match the original capitalization.
+
+```sh
+python3 scripts/photo_aae.py \
+  --mobile "/Volumes/Example/Photos/MobileBackup" \
+  --other "/Volumes/Example/Photos/Other"
+```
+
+The diagnostic compares explicit filename and identifier hints in XML or binary property lists and supported embedded plist or JSON data against previously inventoried media. It never opens referenced media. An edit timestamp describes editing activity. The diagnostic excludes it from capture matching. Opaque data, missing metadata and unmatched references leave the association unresolved. A unique candidate is a lead for review. All existing proposals and sidecars stay intact.
+
+Each run writes aggregate `aae-summary.json` and sensitive `aae-private.json` under a fresh `aae-*` directory alongside the selected report. Share only the aggregate JSON from stdout. The private details map each sidecar to candidate paths and existing actions. Action counts deduplicate media referenced by several sidecars. Check the status and payload counts for gaps. Exit 1 indicates one or more unreadable, changed, oversized (over 8 MiB) or invalid sidecars. A changed mount stops the run.
+
 ### Review proposals in your browser
 
 ```sh

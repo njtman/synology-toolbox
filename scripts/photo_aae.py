@@ -1,0 +1,282 @@
+"""Inspect saved AAE edit sidecars for possible references to inventoried media."""
+import argparse
+from collections import Counter, defaultdict
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import stat
+import sys
+import tempfile
+from xml.parsers.expat import ExpatError
+
+import photo_scan as scan
+from photo_dashboard import latest_snapshot
+
+MAX_BYTES = 8 * 1024 * 1024
+CHANGES = {"rename", "move", "quarantine", "reunite"}
+PARSE_ERRORS = (ValueError, TypeError, OverflowError, RecursionError, IndexError,
+                KeyError, AttributeError, ExpatError)
+NAME_FIELDS = {"originalfilename", "sourcefilename", "assetfilename", "filename"}
+ID_FIELDS = {"contentidentifier", "mediagroupuuid", "assetidentifier", "assetuuid",
+             "originalassetidentifier", "originalassetuuid"}
+
+
+def decode_payload(value):
+    if value is None:
+        return "absent", None
+    if isinstance(value, (dict, list)):
+        return "structured", value
+    if isinstance(value, str):
+        value = value.encode()
+    if not isinstance(value, bytes) or not value:
+        return "empty_or_unknown", None
+    try:
+        if value.lstrip().startswith((b"{", b"[")):
+            return "json", json.loads(value)
+        if value.startswith(b"bplist") or value.lstrip().startswith(b"<"):
+            return "plist", plistlib.loads(value)
+    except PARSE_ERRORS:
+        return "malformed", None
+    return "opaque", None
+
+
+def filename_pattern(item):
+    stem = scan.COPY.sub("", scan.companion_stem(item))
+    if re.fullmatch(r"img_e?\d+", stem):
+        return "camera_number"
+    if re.fullmatch(r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}", stem):
+        return "uuid"
+    if re.search(r"(?:19|20)\d\d[-_]?\d\d[-_]?\d\d", stem):
+        return "date_like"
+    return "other"
+
+
+def references(objects):
+    # Traverse ordinary plist/JSON containers only. Do not instantiate archived objects.
+    pending = list(objects)
+    seen = set()
+    names = set()
+    identifiers = set()
+    while pending:
+        obj = pending.pop()
+        if not isinstance(obj, (list, dict)) or id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        if isinstance(obj, list):
+            pending.extend(obj)
+            continue
+        for field, value in obj.items():
+            if isinstance(value, (list, dict)):
+                pending.append(value)
+            elif isinstance(value, str) and value.strip():
+                label = str(field).casefold()
+                if label in NAME_FIELDS:
+                    names.add(scan.key(Path(value).name))
+                elif label in ID_FIELDS:
+                    identifiers.add(scan.key(value.strip()))
+    return names, identifiers
+
+
+def media_index(items):
+    by_name = defaultdict(set)
+    by_id = defaultdict(set)
+    for i, item in enumerate(items):
+        if item["ext"] not in scan.PHOTOS | scan.VIDEOS:
+            continue
+        by_name[scan.key(Path(item["path"]).name)].add(i)
+        for tag, value in item["tags"].items():
+            if tag.split(":")[-1] in {"ContentIdentifier", "MediaGroupUUID"} and value:
+                by_id[scan.key(str(value).strip())].add(i)
+    return by_name, by_id
+
+
+def inspect_bytes(raw, index):
+    try:
+        fields = plistlib.loads(raw)
+    except PARSE_ERRORS:
+        return {"status": "invalid_plist"}, set()
+    if not isinstance(fields, dict):
+        return {"status": "unexpected_structure"}, set()
+    payload_type, payload = decode_payload(fields.get("adjustmentData"))
+    names, identifiers = references([fields, payload])
+    by_name, by_id = index
+    # Treat even apparently unique matches as leads, especially for reused filenames.
+    name_hits = {i for name in names for i in by_name.get(name, ())}
+    id_hits = {i for identifier in identifiers for i in by_id.get(identifier, ())}
+    hits = name_hits | id_hits
+    if not names and not identifiers:
+        evidence = "no_readable_reference"
+    elif not hits:
+        evidence = "reference_without_match"
+    elif name_hits and id_hits and not name_hits.intersection(id_hits):
+        evidence = "conflicting_references"
+    elif len(hits) > 1:
+        evidence = "multiple_candidates"
+    elif id_hits:
+        evidence = "one_identifier_candidate"
+    else:
+        evidence = "one_filename_candidate"
+    return dict(status="parsed", container="binary" if raw.startswith(b"bplist") else "xml",
+                payload=payload_type, evidence=evidence, has_filename=bool(names),
+                has_identifier=bool(identifiers), has_edit_time="adjustmentTimestamp" in fields,
+                has_format="adjustmentFormatIdentifier" in fields), hits
+
+
+def read_sidecar(root, item, device):
+    path = Path(item["path"])
+    relative = path.relative_to(root)
+    if ".." in relative.parts or path.suffix.casefold() != ".aae":
+        raise ValueError("Unexpected sidecar path")
+    # Pin each directory, refusing links and nested mounts, including during a retry.
+    with ExitStack() as stack:
+        flags = os.O_RDONLY | os.O_NOFOLLOW
+        parent = None
+        for directory in (root, *relative.parts[:-1]):
+            parent = os.open(directory, flags | os.O_DIRECTORY, dir_fd=parent)
+            stack.callback(os.close, parent)
+            if os.fstat(parent).st_dev != device:
+                raise ValueError("Volume changed")
+        fd = os.open(path.name, flags | os.O_NONBLOCK, dir_fd=parent)
+        stream = stack.enter_context(os.fdopen(fd, "rb"))
+        info = os.fstat(fd)
+        expected = tuple(item["sig"])
+        if (not stat.S_ISREG(info.st_mode) or info.st_dev != device
+                or scan.signature(info) != expected):
+            raise ValueError("Sidecar changed")
+        if info.st_size > MAX_BYTES:
+            return None
+        raw = stream.read(MAX_BYTES + 1)
+        current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        if (len(raw) != info.st_size or scan.signature(os.fstat(fd)) != expected
+                or scan.signature(current) != expected):
+            raise ValueError("Sidecar changed during read")
+        return raw
+
+
+def diagnose(items, roots, device, verify, *, progress=False):
+    index = media_index(items)
+    sidecars = [item for item in items if item["ext"] == "aae"]
+    for item in sidecars:
+        if item["root"] not in (0, 1):
+            raise ValueError("Unexpected root")
+        path = Path(item["path"])
+        if not path.is_relative_to(roots[item["root"]]) or ".." in path.parts or path.suffix.lower() != ".aae":
+            raise ValueError("The saved sidecar inventory does not match these roots")
+    counts = {field: Counter() for field in ("status", "container", "payload", "evidence")}
+    fields = Counter()
+    affected = set()
+    details = []
+    verify()
+    for n, item in enumerate(sidecars, 1):
+        if progress and (n == 1 or n % 25 == 0 or n == len(sidecars)):
+            print(f"Checking AAE {n}/{len(sidecars)}", file=sys.stderr, flush=True)
+        root = roots[item["root"]]
+        hits = set()
+        try:
+            raw = scan.retry(lambda: read_sidecar(root, item, device), verify)
+        except (OSError, ValueError):
+            verify()
+            result = {"status": "unreadable_or_changed"}
+        else:
+            if raw is None:
+                result = {"status": "over_size_limit"}
+            else:
+                result, hits = inspect_bytes(raw, index)
+        for field, counter in counts.items():
+            if field in result:
+                counter[result[field]] += 1
+        for field in ("has_filename", "has_identifier", "has_edit_time", "has_format"):
+            if result.get(field):
+                fields[field] += 1
+        affected.update(i for i in hits if items[i]["action"] in CHANGES)
+        candidates = [dict(path=items[i]["path"], action=items[i]["action"]) for i in sorted(hits)]
+        details.append(dict(path=item["path"], candidates=candidates, **result))
+    verify()
+    summary = dict(sidecars=len(sidecars), **counts, fields_present=fields,
+                   filename_patterns=Counter(filename_pattern(i) for i in sidecars),
+                   distinct_candidate_actions=Counter(items[i]["action"] for i in affected))
+    return summary, details
+
+
+def inspect_inventory(roots, state):
+    scan.check_state(state)
+    reports = [p for p in state.glob("*/private.json")
+               if not p.parent.is_symlink() and not p.is_symlink()]
+    if not reports:
+        raise ValueError("No saved inventory")
+    source = latest_snapshot(max(reports, key=lambda p: p.stat().st_mtime_ns))
+    data = scan.read_report(source)
+    items = data["files"]
+    if len(items) != data["summary"]["files"]:
+        raise ValueError("Inventory count mismatch")
+    for item in items:
+        if item["root"] not in (0, 1) or not Path(item["path"]).is_relative_to(roots[item["root"]]):
+            raise ValueError("Use the two original scan roots")
+    share = scan.check_share(roots)
+
+    def verify():
+        if scan.check_share(roots) != share:
+            raise RuntimeError("Share changed during diagnostic")
+
+    summary, details = diagnose(items, roots, share[0], verify, progress=True)
+    output = Path(tempfile.mkdtemp(prefix="aae-", dir=source.parent))
+    scan.write_json(output / "aae-private.json", details)
+    scan.write_json(output / "aae-summary.json", summary)
+    print(f"Private diagnostic saved under {output}", file=sys.stderr)
+    return summary
+
+
+def demo():
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp).resolve()
+        roots = base / "MobileBackup", base / "Other"
+        for root in roots:
+            root.mkdir()
+        items = [dict(path=str(roots[0] / "example.heic"), ext="heic", action="rename",
+                      tags={"Apple:ContentIdentifier": "example-id"})]
+        samples = [
+            plistlib.dumps({"adjustmentData": plistlib.dumps(
+                {"contentIdentifier": "example-id"}, fmt=plistlib.FMT_BINARY)}),
+            plistlib.dumps({"originalFilename": "example.heic"}, fmt=plistlib.FMT_BINARY),
+            plistlib.dumps({"adjustmentData": b"opaque", "adjustmentTimestamp": "example"}),
+            plistlib.dumps({"adjustmentData": b'{"sourceFilename":"missing.jpg"}'}),
+            b"invalid fixture",
+        ]
+        for n, raw in enumerate(samples):
+            path = roots[1] / f"fixture-{n}.AAE"
+            path.write_bytes(raw)
+            items.append(dict(root=1, path=str(path), ext="aae", sig=scan.signature(path.stat())))
+        summary, _ = diagnose(items, roots, base.stat().st_dev, lambda: None)
+        return dict(synthetic=True, **summary)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--demo", action="store_true", help="Run only generated examples")
+    parser.add_argument("--mobile", type=Path, help="Original mounted mobile folder")
+    parser.add_argument("--other", type=Path, help="Original mounted Other folder")
+    args = parser.parse_args()
+    if args.demo:
+        if args.mobile or args.other:
+            parser.error("--demo takes no archive paths")
+        summary = demo()
+    else:
+        if not args.mobile or not args.other:
+            parser.error("Choose --demo or provide both --mobile and --other")
+        roots = tuple(Path(os.path.abspath(p.expanduser())) for p in (args.mobile, args.other))
+        state = Path.home() / "Library/Application Support/SynologyPhotoScan"
+        summary = inspect_inventory(roots, state)
+    print(json.dumps(summary, indent=2))
+    if not args.demo and summary["status"].get("parsed", 0) != summary["sidecars"]:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+        sys.exit(f"AAE diagnostic stopped: {exc}")
