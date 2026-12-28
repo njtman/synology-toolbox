@@ -281,6 +281,42 @@ def progress(label, done, total, started):
     print(f"{label} {done}/{total} · elapsed {elapsed:.0f}s · remaining {remaining}", flush=True)
 
 
+def completed_sources(db, ancestor, mount, inventory):
+    completed = set()
+    while ancestor:
+        earlier, done, pending, _ = replay(db, ancestor)
+        require(earlier["mount"] == mount and earlier["inventory"] == inventory
+                and done == len(earlier["moves"]) and not pending, "Invalid earlier plan")
+        completed.update(m["source"] for m in earlier["moves"])
+        ancestor = earlier.get("parent")
+    return completed
+
+
+def offline_summary(state):
+    require(state.is_dir(), "No local scan state")
+    scan.check_state(state)
+    journal = state / "pilot.sqlite"
+    require(not journal.is_symlink() and journal.is_file(), "Missing local journal")
+    with os.fdopen(os.open(state / "scan.lock", os.O_RDONLY | os.O_NOFOLLOW), "r") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True)) as db:
+            plan, done, pending, _ = replay(db)
+            require(pending is None, "Interrupted operation. Run status first")
+            completed = completed_sources(db, plan.get("parent"), plan["mount"], plan["inventory"])
+            completed.update(m["source"] for m in plan["moves"][:done])
+        report = latest(state)
+        require(report.parent.name == plan["inventory"], "Newer scan. Do not mix plan histories")
+        data = scan.read_report(report)
+        require(data.get("mount") == plan["mount"], "Inventory differs from journal")
+        roots = tuple(map(Path, plan["mount"]["roots"]))
+        eligible = {m["source"] for m in candidates(data, roots)}
+        require(completed <= eligible, "Journal disagrees with saved candidates")
+        total = sum(item["action"] == "rename" for item in data["files"])
+        return dict(offline=True, original_rename_proposals=total, previously_applied=len(completed),
+                    eligible_before_live_checks=len(eligible - completed),
+                    outside_standalone_filter=total - len(eligible))
+
+
 def prepare(db, state, roots, limit, single_writer=False, advance=False):
     mount = identity(roots)
     if not single_writer:
@@ -304,13 +340,7 @@ def prepare(db, state, roots, limit, single_writer=False, advance=False):
     report = latest(state)
     if advance:
         require(report.parent.name == old["inventory"], "New inventory. Do not mix plan histories")
-        ancestor = parent
-        while ancestor:
-            earlier, done, pending, _ = replay(db, ancestor)
-            require(earlier["mount"] == mount and earlier["inventory"] == old["inventory"]
-                    and done == len(earlier["moves"]) and not pending, "Invalid earlier plan")
-            completed.update(m["source"] for m in earlier["moves"])
-            ancestor = earlier.get("parent")
+        completed = completed_sources(db, parent, mount, old["inventory"])
     data = scan.read_report(report)
     require(data.get("mount") == mount, "Run a fresh scan with these exact roots and the updated scanner")
     maximum = 1000 if advance else 10
@@ -557,6 +587,7 @@ def main():
     follow = sub.add_parser("next", help="Verify the previous plan and prepare more independent renames")
     follow.add_argument("--limit", default=100, type=int, help="Maximum files in this plan (1–1000)")
     sub.add_parser("previous", help="Select the preceding plan after reversing the current one")
+    sub.add_parser("summary", help="Show remaining rename counts offline without checking the share")
     for mode in ("status", "apply", "rollback"):
         sub.add_parser(mode)
     args = parser.parse_args()
@@ -566,6 +597,9 @@ def main():
         return
     os.umask(0o077)
     state = Path.home() / "Library/Application Support/SynologyPhotoScan"
+    if args.command == "summary":
+        print(json.dumps(offline_summary(state), indent=2))
+        return
     with locked(state) as db:
         if args.command in ("probe", "prepare"):
             roots = (args.mobile, args.other)

@@ -53,6 +53,8 @@ Checking the previous batch cannot detect new companions in other folders. If up
 
 ## 5. Keep the completed pilot and prepare the next plan
 
+Run `python3 scripts/photo_pilot.py summary` at any time between operations for aggregate counts. It reads the saved inventory and local journal without touching the share. The remaining eligible count includes unapplied candidates in the current plan. Live checks can still block a rename.
+
 If the completed renames look correct in Synology Photos and the original mount and inventory are still current, keep writers paused and run this command.
 
 ```sh

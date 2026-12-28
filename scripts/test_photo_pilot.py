@@ -52,6 +52,30 @@ class PilotTests(unittest.TestCase):
         pilot.record(db, "probe", **self.data["mount"])
         pilot.prepare(db, self.state, self.roots, limit)
 
+    def test_summary_offline_across_plans_and_rollback(self):
+        self.data["files"][-1]["verified"] = True
+        self.report.write_text(json.dumps(self.data))
+        with pilot.locked(self.state) as db:
+            self.start(db, 2)
+            pilot.execute(db, self.state, False, confirm)
+            pilot.prepare(db, self.state, self.roots, 3, advance=True)
+            pilot.execute(db, self.state, False, confirm)
+        journal = self.state / "pilot.sqlite"
+        before = journal.read_bytes()
+        with patch.object(pilot.scan, "check_share", side_effect=AssertionError), \
+                patch.object(pilot, "file_info", side_effect=AssertionError):
+            self.assertEqual(pilot.offline_summary(self.state), dict(offline=True,
+                original_rename_proposals=12, previously_applied=5,
+                eligible_before_live_checks=6, outside_standalone_filter=1))
+        self.assertEqual(journal.read_bytes(), before)
+        with pilot.locked(self.state) as db:
+            pilot.execute(db, self.state, True, confirm)
+        self.assertEqual(pilot.offline_summary(self.state)["eligible_before_live_checks"], 9)
+        with pilot.locked(self.state) as db:
+            pilot.record(db, "intent", index=0, reverse=False)
+        with self.assertRaisesRegex(ValueError, "Interrupted"):
+            pilot.offline_summary(self.state)
+
     def test_next_batch_checkpoint_resume_and_prior_rollback(self):
         for n in range(12, 111):
             path = self.month / f"IMG_{n:04} (1).HEIC"
