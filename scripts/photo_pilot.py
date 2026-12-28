@@ -206,8 +206,9 @@ def position(fd, move, device, initial=False):
     source, target = Path(move["source"]), Path(move["target"])
     check_names(source, target)
     require(os.fstat(fd).st_ino == move["folder"], "Folder identity changed")
+    number = camera(source.stem)
     names = [name for name in os.listdir(fd)
-             if camera(scan.key(Path(name).stem)) == camera(source.stem)]
+             if number in name and camera(scan.key(Path(name).stem)) == number]
     require(len(names) == 1 and names[0] in (source.name, target.name),
             "Missing file, unexpected companion or occupied destination")
     moved = names[0] == target.name
@@ -528,8 +529,23 @@ def approve(prompt):
     return input(prompt)
 
 
-def execute(db, state, reverse, ask=approve):
-    plan, count, sigs = reconcile(db)
+def unstarted_plan(db, state):
+    plan, count, pending, sigs = replay(db)
+    require(plan.get("mode") == "single-writer" and plan.get("all_eligible"),
+            "Per-file verification requires a prepared single-writer --all plan")
+    require(not count and pending is None and last(db, "intent")[0] < last(db, "plan")[0],
+            "Plan already started. Check status and use ordinary apply for recovery")
+    require(latest(state).parent.name == plan["inventory"], "Newer inventory. Review it first")
+    verify_mount(plan)
+    return plan, count, sigs
+
+
+def execute(db, state, reverse, ask=approve, *, per_file=False):
+    require(not (per_file and reverse), "Rollback requires full reconciliation")
+    def validate():
+        return unstarted_plan(db, state) if per_file else reconcile(db)
+
+    plan, count, sigs = validate()
     single_writer = plan.get("mode") == "single-writer"
     order = list(range(count-1, -1, -1) if reverse else range(count, len(sigs)))
     if not order:
@@ -543,17 +559,22 @@ def execute(db, state, reverse, ask=approve):
         if not single_writer:
             require(last(db, "probe")[1] == plan["mount"], "Missing matching share probe")
     direction = "ROLLBACK" if reverse else "APPLY"
+    if per_file:
+        print("Journal shows 0 moves started in this plan. Each file will be checked before and after rename.")
+        print("A later conflict stops the plan and leaves earlier verified renames in place.")
     print(direction, len(order), "photo renames. Review every path.")
     display(plan, order, reverse, state)
     safety = "WRITERS PAUSED" if reverse else "BACKUP AND RESTORE VERIFIED WRITERS PAUSED"
     if single_writer:
         safety += " SINGLE WRITER"
-    token = direction + " " + checksum([plan, order, sigs, direction])[:12] + " " + safety
+    if per_file:
+        safety += " PER FILE"
+    token = direction + " " + checksum([plan, order, sigs, direction, per_file])[:12] + " " + safety
     if ask(f"Type {token} to confirm, or press Enter to cancel: ") != token:
         print("Cancelled.")
         return False
-    require(reconcile(db) == (plan, count, sigs), "Batch changed during approval")
-    record(db, "approval", token=token, order=order)
+    require(validate() == (plan, count, sigs), "Batch changed during approval")
+    record(db, "approval", token=token, order=order, per_file=per_file)
     device = plan["mount"]["share"][0]
     started = time.monotonic()
     for n, i in enumerate(order, 1):
@@ -623,7 +644,10 @@ def main():
     size.add_argument("--all", action="store_true", help="Prepare all remaining eligible standalone renames")
     sub.add_parser("previous", help="Select the preceding plan after reversing the current one")
     sub.add_parser("summary", help="Show remaining rename counts offline without checking the share")
-    for mode in ("status", "apply", "rollback"):
+    apply = sub.add_parser("apply")
+    apply.add_argument("--per-file", action="store_true",
+                       help="For an unstarted single-writer --all plan, verify each file at rename time")
+    for mode in ("status", "rollback"):
         sub.add_parser(mode)
     args = parser.parse_args()
     require(sys.platform == "darwin", "Requires macOS")
@@ -653,7 +677,7 @@ def main():
             print(f"Verified {count}/{len(plan['moves'])} at proposed names.")
             display(plan, range(len(plan["moves"])), False, state)
         else:
-            execute(db, state, args.command == "rollback")
+            execute(db, state, args.command == "rollback", per_file=getattr(args, "per_file", False))
 
 
 if __name__ == "__main__":

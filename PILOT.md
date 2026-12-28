@@ -80,6 +80,16 @@ The first command prepares a plan without renaming photos. The second rechecks t
 
 After completion, run `caffeinate -i python3 scripts/photo_pilot.py status`. The single-writer limitation applies in both directions. Rollback covers the entire applied portion of this plan, leaving earlier plans intact.
 
+### Start a saved overnight plan with per-file checks
+
+If the single-writer `--all` plan is already prepared and no rename in that plan has started, you can run the following directly. This includes stopping during either full verification pass before the first rename. Do not prepare the plan again.
+
+```sh
+caffeinate -i python3 scripts/photo_pilot.py apply --per-file
+```
+
+This mode checks the saved plan, journal, current inventory selection and mount before and after fresh approval. It skips the two full-plan file checks. It still verifies each file's identity, SHA-256, folder and destination immediately before the rename and verifies the resulting path and contents afterward. A problem later in the list can leave earlier files renamed. Keep other writers paused. If the journal contains any rename intent for the current plan, the option refuses to start. Use status and the ordinary recovery steps below.
+
 ## If interrupted
 
 Keep the private journal at `~/Library/Application Support/SynologyPhotoScan/pilot.sqlite` and any SQLite companion files. Do not edit, relocate or delete them. Keep writers paused. Restore connectivity to the original mount and run status first. The tool stops on changed mount identity, changed files, an occupied reverse destination, two copies or neither path present. Stop for manual reconciliation if any check fails. Do not create a new plan to bypass a failed check.

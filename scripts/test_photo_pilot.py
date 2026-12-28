@@ -52,6 +52,53 @@ class PilotTests(unittest.TestCase):
         pilot.record(db, "probe", **self.data["mount"])
         pilot.prepare(db, self.state, self.roots, limit)
 
+    def prepare_all(self, db):
+        pilot.prepare(db, self.state, self.roots, 10, single_writer=True)
+        pilot.execute(db, self.state, False, confirm)
+        pilot.prepare(db, self.state, self.roots, None, single_writer=True, advance=True)
+
+    def test_interrupt_after_approval_then_check_per_file(self):
+        with pilot.locked(self.state) as db:
+            self.prepare_all(db)
+            real = pilot.reconcile
+            with patch.object(pilot, "reconcile", side_effect=[real(db), KeyboardInterrupt]), \
+                    self.assertRaises(KeyboardInterrupt):
+                pilot.execute(db, self.state, False, confirm)
+            self.assertEqual(pilot.replay(db)[1], 0)
+        with pilot.locked(self.state) as db, patch.object(pilot, "file_info", wraps=pilot.file_info) as reads:
+            self.assertFalse(pilot.execute(db, self.state, False, lambda p: "", per_file=True))
+            reads.assert_not_called()
+            self.assertTrue(pilot.execute(db, self.state, False, confirm, per_file=True))
+            self.assertEqual(reads.call_count, 4)
+            self.assertEqual(pilot.replay(db)[1], 2)
+            with self.assertRaisesRegex(ValueError, "already started"):
+                pilot.execute(db, self.state, False, confirm, per_file=True)
+            self.assertTrue(pilot.execute(db, self.state, True, confirm))
+            self.assertTrue(self.target.exists())
+
+    def test_per_file_late_conflict_stops_and_preserves_completed_prefix(self):
+        with pilot.locked(self.state) as db:
+            self.prepare_all(db)
+            last = self.data["files"][-1]
+            Path(last["destination"]).write_bytes(b"other file")
+            with self.assertRaises(ValueError):
+                pilot.execute(db, self.state, False, confirm, per_file=True)
+            self.assertEqual(pilot.replay(db)[1], 1)
+            self.assertTrue(Path(last["path"]).exists())
+            self.assertEqual(Path(last["destination"]).read_bytes(), b"other file")
+            with self.assertRaisesRegex(ValueError, "already started"):
+                pilot.execute(db, self.state, False, confirm, per_file=True)
+
+    def test_per_file_blocks_mount_change_during_approval(self):
+        with pilot.locked(self.state) as db:
+            self.prepare_all(db)
+            def change(prompt):
+                self.mount.return_value = (self.device, "different")
+                return confirm(prompt)
+            with self.assertRaisesRegex(ValueError, "Share changed"):
+                pilot.execute(db, self.state, False, change, per_file=True)
+            self.assertEqual(pilot.replay(db)[1], 0)
+
     def test_all_above_limit_is_prepare_only_and_cancelable(self):
         for n in range(12, 1012):
             parent = self.month.parent / f"{n//100+1:02}"
