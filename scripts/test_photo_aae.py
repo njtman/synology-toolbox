@@ -176,6 +176,62 @@ class AAETests(unittest.TestCase):
         self.assertNotIn("1111", out.getvalue())
         self.assertNotIn("14422", out.getvalue())
 
+    def test_timing_match_boundaries(self):
+        for delta, expected in [(-50460, "match"), (-50461, "outside"), (43260, "match"),
+                                (43261, "outside"), (1800, "fractional"), (14461, "outside")]:
+            self.assertEqual(aae.timing_match(dict(basis="assumed_eastern", raw_seconds=delta)), expected)
+        self.assertEqual(aae.timing_match(dict(basis="explicit_offsets", adjusted_seconds=3600)), "outside")
+        self.assertEqual(aae.timing_match(dict(basis="explicit_offsets", adjusted_seconds=-60)), "match")
+
+    def test_uniqueness_offline(self):
+        state = self.base / "Library/Application Support/SynologyPhotoScan"
+        folder = state / "scan/aae-example"
+        folder.mkdir(parents=True)
+        (folder.parent / "private.json").write_text("{}")
+        for n in range(1, 4):
+            self.items.append(dict(path=f"IMG_2468 ({n}).jpg", ext="jpg", action="rename",
+                                   tags={"ExifIFD:DateTimeOriginal": f"2023:01:0{n} 12:00:00"}))
+        for n in (1, 2, 3):
+            self.add_sidecar(f"IMG_2468 ({n})O.aae", plistlib.dumps({
+                "adjustmentTimestamp": dt.datetime(2023, 1, n, 16, 0, 10)}))
+        _, details = self.diagnose()
+        private = folder / "aae-private.json"
+        private.write_text(json.dumps(details))
+        with patch.object(Path, "home", return_value=self.base), \
+                patch.object(aae.sys, "argv", ["photo_aae.py", "--uniqueness"]), \
+                patch.object(aae.scan, "check_state"), \
+                patch.object(aae.scan, "check_share", side_effect=AssertionError), \
+                patch.object(aae, "read_sidecar", side_effect=AssertionError), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(aae.main(), 0)
+        report = json.loads(out.getvalue())
+        self.assertEqual(report["unopposed_timing_leads"], 3)
+        self.assertEqual(report["by_group"]["unique_copy"], {"one": 3})
+        self.assertNotIn("2468", out.getvalue())
+        self.assertEqual(json.loads(private.read_text()), details)
+
+        details[0]["camera_candidates"][1]["raw_seconds"] = 3600
+        details[2]["camera_candidates"][0]["basis"] = "missing_capture"
+        report = aae.uniqueness_summary(details)
+        self.assertEqual(report["outcomes"], {"multiple": 1, "one": 2})
+        self.assertEqual(report["shared_targets"], 1)
+        self.assertEqual(report["one_match_holds"], {"shared_timing_match": 1, "incomplete_timing": 1})
+        self.assertEqual(report["unopposed_timing_leads"], 0)
+
+    def test_missing_edit_and_conflicting_leads(self):
+        hit = dict(path="IMG_1234.jpg", basis="assumed_eastern", raw_seconds=-7200, same_copy=False)
+        item = dict(path="IMG_O1234 (2).aae", status="parsed", edit_time_status="usable",
+                    evidence="one_filename_candidate", candidates=[dict(path="different.jpg")],
+                    camera_candidates=[hit, dict(hit, path="other.jpg", raw_seconds=1800)])
+        unknown = dict(item, path="IMG_1234O.aae", edit_time_status="absent",
+                       candidates=[], camera_candidates=[dict(hit, basis="missing_edit")])
+        result = aae.uniqueness_summary([item, unknown])
+        self.assertEqual(result["outcomes"], {"one": 1, "missing_edit": 1})
+        self.assertEqual(result["held_one_match"], 1)
+        self.assertEqual(result["one_match_holds"], {"copy_mismatch": 1,
+            "fractional_hour_competitor": 1, "reference_conflict_or_unresolved": 1,
+            "other_sidecar_unresolved": 1})
+
     def test_signed_bins(self):
         self.assertEqual([aae.signed_bin(s) for s in (-86401, -1800, -60, 61, 900, 86401)],
                          ["below_-24h", "-00:30", "+00:00", "off_grid", "+00:15", "above_24h"])

@@ -433,7 +433,98 @@ def offset_summary(details):
     return dict(offline=True, sidecars=len(details), **groups)
 
 
-def offline_offsets(state):
+def timing_match(row):
+    """Test close clock alignment, never infer a capture zone or assign ownership."""
+    basis = row["basis"]
+    if basis == "explicit_offsets":
+        return "match" if abs(row["adjusted_seconds"]) <= 60 else "outside"
+    if basis != "assumed_eastern":
+        return "unknown"
+    # Assume the edit clock is UTC. Ignore the earlier Eastern correction.
+    # Edit minus capture has the opposite sign to the local UTC offset.
+    delta = row["raw_seconds"]
+    quarter = round(delta / 900)
+    if not -56 <= quarter <= 48 or abs(delta - quarter * 900) > 60:
+        return "outside"
+    return "fractional" if quarter % 4 else "match"
+
+
+def uniqueness_summary(details):
+    claims = Counter()
+    unresolved = Counter()
+    leads = []
+    groups = {}
+    outcomes = Counter()
+    holds = Counter()
+    for item in details:
+        for ref in item.get("candidates", []):
+            unresolved[scan.key(ref["path"])] += 1
+        hint = scan.aae_camera_hint(item["path"])
+        if item["status"] != "parsed" or not hint:
+            outcomes["unparsed_or_unsupported"] += 1
+            continue
+        rows = item["camera_candidates"]
+        if any("basis" not in row for row in rows):
+            raise ValueError("This diagnostic predates saved clock gaps")
+        numbered = hint[1] != hint[2]
+        copies = sum(row["same_copy"] for row in rows)
+        group = ("unnumbered" if not numbered else "unique_copy" if copies == 1
+                 else "multiple_copies" if copies else "no_matching_copy")
+        counts = groups.setdefault(group, Counter())
+        matches = []
+        uncertain = set()
+        for row in rows:
+            result = timing_match(row)
+            if result == "match":
+                matches.append(row)
+            elif result != "outside":
+                uncertain.add(result)
+                unresolved[scan.key(row["path"])] += 1
+        # Ambiguous sidecars still compete with otherwise unique leads.
+        claims.update({scan.key(row["path"]) for row in matches})
+        if item["edit_time_status"] != "usable":
+            outcome = "missing_edit"
+        elif not matches:
+            outcome = "none_incomplete" if uncertain else "none"
+        elif len(matches) > 1:
+            outcome = "multiple"
+        else:
+            outcome = "one"
+            row = matches[0]
+            reasons = set()
+            if "unknown" in uncertain:
+                reasons.add("incomplete_timing")
+            if "fractional" in uncertain:
+                reasons.add("fractional_hour_competitor")
+            if numbered and not row["same_copy"]:
+                reasons.add("copy_mismatch")
+            if item["evidence"] != "no_readable_reference":
+                refs = {scan.key(ref["path"]) for ref in item["candidates"]}
+                if refs != {scan.key(row["path"])} or item["evidence"] == "conflicting_references":
+                    reasons.add("reference_conflict_or_unresolved")
+                if scan.key(row["path"]) in refs:
+                    unresolved[scan.key(row["path"])] -= 1
+            leads.append((scan.key(row["path"]), reasons))
+        counts[outcome] += 1
+        outcomes[outcome] += 1
+
+    clear = 0
+    for path, reasons in leads:
+        if claims[path] > 1:
+            reasons.add("shared_timing_match")
+        if unresolved[path]:
+            reasons.add("other_sidecar_unresolved")
+        if reasons:
+            holds.update(reasons)
+        else:
+            clear += 1
+    return dict(offline=True, sidecars=len(details), outcomes=outcomes, by_group=groups,
+                shared_targets=sum(n > 1 for n in claims.values()),
+                one_match_holds=holds, held_one_match=len(leads) - clear,
+                unopposed_timing_leads=clear)
+
+
+def offline_details(state):
     source = inventory_source(state)
     reports = []
     for folder in source.parent.glob("aae-*"):
@@ -445,7 +536,7 @@ def offline_offsets(state):
     if not reports:
         raise ValueError("No AAE diagnostic alongside the latest inventory")
     latest = max(reports, key=lambda p: p.stat().st_mtime_ns)
-    return offset_summary(json.loads(latest.read_text()))
+    return json.loads(latest.read_text())
 
 
 def inspect_inventory(roots, state):
@@ -502,14 +593,17 @@ def demo():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--demo", action="store_true", help="Run only generated examples")
-    parser.add_argument("--offsets", action="store_true", help="Analyze saved AAE clock gaps offline")
+    offline = parser.add_mutually_exclusive_group()
+    offline.add_argument("--offsets", action="store_true", help="Analyze saved AAE clock gaps offline")
+    offline.add_argument("--uniqueness", action="store_true", help="Check saved AAE timing leads offline")
     parser.add_argument("--mobile", type=Path, help="Original mounted mobile folder")
     parser.add_argument("--other", type=Path, help="Original mounted Other folder")
     args = parser.parse_args()
-    if args.offsets:
+    if args.offsets or args.uniqueness:
         if args.demo or args.mobile or args.other:
-            parser.error("--offsets runs alone without archive paths")
-        summary = offline_offsets(Path.home() / "Library/Application Support/SynologyPhotoScan")
+            parser.error("Offline checks run alone without archive paths")
+        details = offline_details(Path.home() / "Library/Application Support/SynologyPhotoScan")
+        summary = uniqueness_summary(details) if args.uniqueness else offset_summary(details)
     elif args.demo:
         if args.mobile or args.other:
             parser.error("--demo takes no archive paths")
@@ -521,7 +615,7 @@ def main():
         state = Path.home() / "Library/Application Support/SynologyPhotoScan"
         summary = inspect_inventory(roots, state)
     print(json.dumps(summary, indent=2))
-    if not (args.demo or args.offsets) and summary["status"].get("parsed", 0) != summary["sidecars"]:
+    if not (args.demo or args.offsets or args.uniqueness) and summary["status"].get("parsed", 0) != summary["sidecars"]:
         return 1
     return 0
 
