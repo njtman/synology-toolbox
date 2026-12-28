@@ -1,6 +1,6 @@
 # Synology Photos rename pilot
 
-Use this macOS pilot on one Mac with the share mounted. It can rename up to ten standalone photos in their current month folders. It cannot move media between folders, reunite pairs, associate edits, quarantine files or run a deletion command. The scanner and dashboard remain read-only on the archive.
+Use this macOS utility on one Mac with the share mounted. It starts with up to ten standalone photos and can prepare follow-up plans for more independent renames. It cannot move media between folders, reunite pairs, associate edits, quarantine files or run a deletion command. The scanner and dashboard remain read-only on the archive.
 
 ## 1. Verify recovery
 
@@ -49,7 +49,21 @@ python3 scripts/photo_pilot.py rollback
 
 Review the reverse order and give separate approval. Run status again. Expect zero files at proposed names. Verify the originals. If the same share stayed mounted, all other writers stayed paused and nothing else changed, you can repeat just the prepare command with a larger limit up to ten. Preparation checks the previous batch against the journal and rechecks the selected files. It accepts the exact change timestamp recorded after rollback and retains the previous hash. The restored photo may be selected again. The saved inventory stays unchanged.
 
-If uploads resumed or files changed elsewhere, refresh the inventory first. Checking the previous batch cannot detect new companions in other folders. Test controlled upload resumption before scaling beyond the pilot.
+Checking the previous batch cannot detect new companions in other folders. If uploads resumed or other writers made changes, stop and review the inventory before expanding scope.
+
+## 5. Keep the completed pilot and prepare the next plan
+
+If the completed renames look correct in Synology Photos and the original mount and inventory are still current, keep writers paused and run this command.
+
+```sh
+python3 scripts/photo_pilot.py next --limit 100
+```
+
+This command makes no archive changes. It inherits the prior roots and rename mode, checks the last plan against the share, excludes all previously completed plans in this chain and verifies up to 100 new candidates. It reports how many independent files passed the inventory filters before live checks. Other proposed renames may involve potential companions or need different handling. A new scan, a changed mount or a partially applied plan blocks continuation.
+
+Review the displayed paths. Run `python3 scripts/photo_pilot.py apply` separately to approve the exact plan, then `python3 scripts/photo_pilot.py status` to verify it. Each phase estimates its own remaining time. Check the results in Synology Photos before increasing the limit. A follow-up plan can include up to 1,000 files, divided into groups of 100 with one initial approval. Each move has its own durable journal entry. A restart requires fresh confirmation for the remainder.
+
+Rollback affects only the active plan, including all its completed groups. To go further back, first roll back the current plan and check status. Then run `python3 scripts/photo_pilot.py previous` to verify and select the preceding completed plan. This selection makes no archive changes. A separate rollback approval is required for each plan. You can also use `previous` to leave an unapplied follow-up plan. Keep the same inventory throughout the chain.
 
 ## If interrupted
 

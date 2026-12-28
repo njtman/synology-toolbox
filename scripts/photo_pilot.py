@@ -274,28 +274,64 @@ def last(db, kind):
     return (row[0], json.loads(row[1])) if row else (0, None)
 
 
-def prepare(db, state, roots, limit, single_writer=False):
+def progress(label, done, total, started):
+    elapsed = time.monotonic() - started
+    eta = elapsed * (total - done) / done if done else None
+    remaining = f"{eta:.0f}s" if eta is not None else "estimating"
+    print(f"{label} {done}/{total} · elapsed {elapsed:.0f}s · remaining {remaining}", flush=True)
+
+
+def prepare(db, state, roots, limit, single_writer=False, advance=False):
     mount = identity(roots)
     if not single_writer:
         require(last(db, "probe")[1] == mount, "Exclusive mode requires a successful probe on this mount")
     previous, _ = last(db, "plan")
+    parent = None
+    completed = set()
+    if advance:
+        require(previous, "Complete a pilot first")
     if previous:
         old, count, pending, _ = replay(db)
-        require(not count and pending is None, "Existing pilot active. Check status and rollback first")
+        require(pending is None, "Interrupted operation. Run status first")
+        if advance:
+            require(count == len(old["moves"]) or (not count and old.get("parent")),
+                    "Finish the current plan before advancing")
+            parent = previous if count else old["parent"]
+            require(mount == old["mount"] and single_writer == (old.get("mode") == "single-writer"),
+                    "Mount or rename mode changed")
+        else:
+            require(not count and not old.get("parent"), "Existing plan active. Use next or check status")
     report = latest(state)
+    if advance:
+        require(report.parent.name == old["inventory"], "New inventory. Do not mix plan histories")
+        ancestor = parent
+        while ancestor:
+            earlier, done, pending, _ = replay(db, ancestor)
+            require(earlier["mount"] == mount and earlier["inventory"] == old["inventory"]
+                    and done == len(earlier["moves"]) and not pending, "Invalid earlier plan")
+            completed.update(m["source"] for m in earlier["moves"])
+            ancestor = earlier.get("parent")
     data = scan.read_report(report)
     require(data.get("mount") == mount, "Run a fresh scan with these exact roots and the updated scanner")
-    require(1 <= limit <= 10, "Choose between one and ten renames")
+    maximum = 1000 if advance else 10
+    require(1 <= limit <= maximum, f"Choose between one and {maximum} renames")
     restored = {}
     if previous and report.parent.name == old["inventory"]:
         require(old["mount"] == mount, "Previous pilot used a different mount")
         print("Checking the previous batch against the journal.", flush=True)
-        _, count, sigs = reconcile(db)
-        require(count == 0, "Previous rollback is incomplete")
-        restored = {move["source"]: (move, sig) for move, sig in zip(old["moves"], sigs)}
+        _, checked, sigs = reconcile(db)
+        require(checked == count, "Previous plan changed")
+        if not checked:
+            restored = {move["source"]: (move, sig) for move, sig in zip(old["moves"], sigs)}
     moves = []
-    for move in candidates(data, roots):
-        print(f"Checking candidate {len(moves)+1}/{limit}", flush=True)
+    print("Selecting independent renames from the local inventory.", flush=True)
+    eligible = [m for m in candidates(data, roots) if m["source"] not in completed]
+    print(f"{len(completed)} previously applied · {len(eligible)} eligible before live checks")
+    selected = eligible[:limit]
+    require(selected, "No further independent renames in this inventory")
+    started = time.monotonic()
+    progress("Checking", 0, len(selected), started)
+    for move in selected:
         with directory(roots[0], Path(move["source"]).parent.parts, mount["share"][0]) as fd:
             move["folder"] = os.fstat(fd).st_ino
             if move["source"] in restored:
@@ -310,27 +346,41 @@ def prepare(db, state, roots, limit, single_writer=False):
             moved, _ = position(fd, move, mount["share"][0], initial=True)
             require(not moved, "Source already moved")
         moves.append(move)
-        if len(moves) == limit:
-            break
+        progress("Checking", len(moves), len(selected), started)
     require(moves and identity(roots) == mount, "No eligible files or mount changed")
     plan = dict(mount=mount, inventory=report.parent.name, moves=moves, nonce=secrets.token_hex(12),
                 mode="single-writer" if single_writer else "exclusive")
+    if parent:
+        plan["parent"] = parent
     record(db, "plan", plan=plan, digest=checksum(plan))
     print("Prepared only. No archive changes.")
     display(plan, range(len(moves)), False)
 
 
-def replay(db):
-    start, row = last(db, "plan")
+def replay(db, start=None):
+    if start is None:
+        start, row = last(db, "plan")
+    else:
+        entry = db.execute("SELECT payload FROM events WHERE kind='plan' AND id=?", (start,)).fetchone()
+        require(entry, "Missing earlier plan")
+        row = json.loads(entry[0])
     require(row and checksum(row["plan"]) == row["digest"], "Missing or damaged pilot plan")
     plan = row["plan"]
     require(plan.get("mode", "exclusive") in ("single-writer", "exclusive"), "Unknown rename mode")
-    require(1 <= len(plan["moves"]) <= 10, "Invalid plan size")
+    require(0 <= plan.get("parent", 0) < start, "Invalid plan history")
+    require(1 <= len(plan["moves"]) <= (1000 if plan.get("parent") else 10), "Invalid plan size")
     sigs = [move["sig"] for move in plan["moves"]]
     count, pending = 0, None
     for kind, raw in db.execute("SELECT kind,payload FROM events WHERE id>? ORDER BY id", (start,)):
+        if kind == "plan":
+            break
         event = json.loads(raw)
-        if kind == "intent":
+        if kind == "restored_plan":
+            require(count == 0 and not pending and len(event["sigs"]) == len(sigs),
+                    "Invalid previous plan checkpoint")
+            sigs = event["sigs"]
+            count = len(sigs)
+        elif kind == "intent":
             i = event["index"]
             require(pending is None and 0 <= i < len(sigs) and i == count - int(event["reverse"]),
                     "Invalid move order")
@@ -359,12 +409,14 @@ def opened(plan, move):
         yield fd
 
 
-def reconcile(db):
-    plan, count, pending, sigs = replay(db)
+def reconcile(db, start=None):
+    plan, count, pending, sigs = replay(db, start)
+    require(start is None or not pending, "Earlier plan was interrupted")
     device = plan["mount"]["share"][0]
     resolution = None
+    started = time.monotonic()
+    progress("Verifying", 0, len(sigs), started)
     for i, move in enumerate(plan["moves"]):
-        print(f"Verifying {i+1}/{len(sigs)}", flush=True)
         with opened(plan, move) as fd:
             moved, sig = position(fd, move, device)
         interrupted = pending and i == pending["index"]
@@ -372,12 +424,27 @@ def reconcile(db):
             require(moved == (i < count) and sig == sigs[i], "Unexpected change outside journal")
         if interrupted:
             resolution = dict(index=i, moved=moved, sig=sig)
+        progress("Verifying", i+1, len(sigs), started)
     verify_mount(plan)
     if resolution:
         record(db, "reconciled", **resolution)
         print("Interrupted intent reconciled. No archive writes during reconciliation.")
         plan, count, _, sigs = replay(db)
     return plan, count, sigs
+
+
+def previous_plan(db):
+    current, count, pending, _ = replay(db)
+    require(current.get("parent") and not count and not pending,
+            "Previous requires a fully reversed or unapplied follow-up plan")
+    plan, done, sigs = reconcile(db, current["parent"])
+    require(done == len(plan["moves"]), "Earlier plan is incomplete")
+    # Atomically restore the active cursor while keeping the original history.
+    with db:
+        db.executemany("INSERT INTO events(stamp,kind,payload) VALUES(?,?,?)", [
+            (time.time(), "plan", json.dumps(dict(plan=plan, digest=checksum(plan)))),
+            (time.time(), "restored_plan", json.dumps(dict(sigs=sigs)))])
+    print(f"Earlier plan selected, {done} applied. No archive changes.")
 
 
 def display(plan, order, reverse):
@@ -426,7 +493,10 @@ def execute(db, state, reverse, ask=approve):
     require(reconcile(db) == (plan, count, sigs), "Batch changed during approval")
     record(db, "approval", token=token, order=order)
     device = plan["mount"]["share"][0]
+    started = time.monotonic()
     for n, i in enumerate(order, 1):
+        if (n - 1) % 100 == 0:
+            print(f"{direction} batch {(n-1)//100+1}/{(len(order)+99)//100}", flush=True)
         move = plan["moves"][i]
         with opened(plan, move) as fd:
             require(position(fd, move, device) == (reverse, sigs[i]), "Unexpected pre-move state")
@@ -444,7 +514,9 @@ def execute(db, state, reverse, ask=approve):
             require(moved != reverse, "Rename did not reach expected path")
         verify_mount(plan)
         record(db, "verified", index=i, moved=moved, sig=sig)
-        print(f"Verified {n}/{len(order)}", flush=True)
+        progress("Verified", n, len(order), started)
+        if n % 100 == 0 or n == len(order):
+            record(db, "checkpoint", reverse=reverse, index=i, verified=n)
     return True
 
 
@@ -482,6 +554,9 @@ def main():
             p.add_argument("--limit", default=10, type=int, choices=range(1, 11))
             p.add_argument("--single-writer", action="store_true",
                            help="Use a non-atomic destination check and ordinary rename in both directions")
+    follow = sub.add_parser("next", help="Verify the previous plan and prepare more independent renames")
+    follow.add_argument("--limit", default=100, type=int, help="Maximum files in this plan (1–1000)")
+    sub.add_parser("previous", help="Select the preceding plan after reversing the current one")
     for mode in ("status", "apply", "rollback"):
         sub.add_parser(mode)
     args = parser.parse_args()
@@ -498,6 +573,12 @@ def main():
                 run_probe(db, roots)
             else:
                 prepare(db, state, roots, args.limit, single_writer=args.single_writer)
+        elif args.command == "next":
+            plan = replay(db)[0]
+            prepare(db, state, verify_mount(plan), args.limit,
+                    single_writer=plan.get("mode") == "single-writer", advance=True)
+        elif args.command == "previous":
+            previous_plan(db)
         elif args.command == "status":
             plan, count, _ = reconcile(db)
             print(f"Verified {count}/{len(plan['moves'])} at proposed names.")

@@ -52,6 +52,79 @@ class PilotTests(unittest.TestCase):
         pilot.record(db, "probe", **self.data["mount"])
         pilot.prepare(db, self.state, self.roots, limit)
 
+    def test_next_batch_checkpoint_resume_and_prior_rollback(self):
+        for n in range(12, 111):
+            path = self.month / f"IMG_{n:04} (1).HEIC"
+            path.write_bytes(f"example {n}".encode())
+            self.data["files"].append(dict(self.data["files"][0], path=str(path),
+                destination=str(path.with_name(f"IMG_{n:04}.HEIC")), sig=pilot.scan.signature(path.stat())))
+        self.data["summary"]["files"] = len(self.data["files"])
+        self.report.write_text(json.dumps(self.data))
+        with pilot.locked(self.state) as db:
+            pilot.prepare(db, self.state, self.roots, 10, single_writer=True)
+            pilot.execute(db, self.state, False, confirm)
+        with patch.object(Path, "home", return_value=self.state), \
+                patch.object(pilot, "locked", return_value=pilot.locked(self.state)), patch.object(pilot, "latest", return_value=self.report), \
+                patch.object(sys, "argv", ["photo_pilot.py", "next", "--limit", "101"]), \
+                patch.object(pilot.os, "umask"), patch.object(pilot.scan, "run", side_effect=AssertionError):
+            pilot.main()
+        with pilot.locked(self.state) as db:
+            plan, count, _, _ = pilot.replay(db)
+            self.assertEqual((len(plan["moves"]), count, plan["mode"]), (101, 0, "single-writer"))
+            self.assertTrue(plan["moves"][0]["source"].endswith("IMG_0010 (1).HEIC"))
+            self.assertTrue(self.target.exists())
+            original = pilot.single_writer_rename
+            def stop(fd, a, b):
+                if a == "IMG_0110 (1).HEIC":
+                    raise OSError("disconnect")
+                original(fd, a, b)
+            with patch.object(pilot, "single_writer_rename", stop), self.assertRaises(OSError):
+                pilot.execute(db, self.state, False, confirm)
+            self.assertEqual(pilot.last(db, "checkpoint")[1]["verified"], 100)
+            with self.assertRaises(ValueError):
+                pilot.prepare(db, self.state, self.roots, 100, True, True)
+        with pilot.locked(self.state) as db:
+            self.assertEqual(pilot.reconcile(db)[1], 100)
+            with self.assertRaises(ValueError):
+                pilot.previous_plan(db)
+            self.assertFalse(pilot.execute(db, self.state, False, lambda _: ""))
+            self.assertTrue(pilot.execute(db, self.state, False, confirm))
+            self.assertEqual(pilot.replay(db)[1], 101)
+            self.assertTrue(pilot.execute(db, self.state, True, confirm))
+            self.assertEqual(pilot.replay(db)[1], 0)
+            self.assertTrue(self.target.exists())
+            pilot.previous_plan(db)
+            self.assertEqual(pilot.reconcile(db)[1], 10)
+            self.assertTrue(pilot.execute(db, self.state, True, confirm))
+            self.assertTrue(all(Path(row["path"]).exists() for row in self.data["files"]))
+
+    def test_next_excludes_all_ancestors_and_stops_when_exhausted(self):
+        with pilot.locked(self.state) as db:
+            self.start(db, 10)
+            pilot.execute(db, self.state, False, confirm)
+            for n in (10, 11):
+                pilot.prepare(db, self.state, self.roots, 1, advance=True)
+                self.assertTrue(pilot.replay(db)[0]["moves"][0]["source"].endswith(f"IMG_{n:04} (1).HEIC"))
+                pilot.execute(db, self.state, False, confirm)
+            with self.assertRaisesRegex(ValueError, "No further"):
+                pilot.prepare(db, self.state, self.roots, 1, advance=True)
+            for count in (1, 10):
+                pilot.execute(db, self.state, True, confirm)
+                pilot.previous_plan(db)
+                self.assertEqual(pilot.reconcile(db)[1], count)
+
+    def test_next_refuses_damaged_prior_file_or_changed_report(self):
+        with pilot.locked(self.state) as db:
+            self.start(db)
+            pilot.execute(db, self.state, False, confirm)
+            self.target.write_bytes(b"altered")
+            with self.assertRaises(ValueError):
+                pilot.prepare(db, self.state, self.roots, 100, advance=True)
+            with patch.object(pilot, "latest", return_value=self.state / "new/private.json"), \
+                    self.assertRaisesRegex(ValueError, "New inventory"):
+                pilot.prepare(db, self.state, self.roots, 100, advance=True)
+            self.assertEqual(pilot.replay(db)[1], 2)
+
     def test_probe_and_real_exclusive_collision(self):
         folder = self.state / "scratch"
         folder.mkdir()

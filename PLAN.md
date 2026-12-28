@@ -1,6 +1,6 @@
 # Synology Photos archive cleanup
 
-**Phase 3 in progress.** The [read-only scanner](scripts/photo_scan.py) and the [rename pilot](PILOT.md) passed local synthetic tests. The mounted share rejected exclusive renames. The optional single-writer pilot is pending. The owner reviews the offline dashboard and decides which report details to share. Every change to the archive requires separate approval.
+**Phase 4 in progress.** The mounted share rejected exclusive renames. The owner verified the [single-writer pilot](PILOT.md) in Synology Photos and tested rollback. Follow-up plans remain restricted to independent same-folder renames. Every plan and rollback requires owner approval.
 
 ## 1. Build and test the scanner
 
@@ -36,7 +36,8 @@ The [local rehearsal](scripts/photo_rehearsal.py) models the approval and recove
 - [ ] Choose a quarantine directory on the same share outside the indexed photo tree. Preserve original relative paths by batch and source root. Pause iPhone uploads and other writers.
 - [x] Develop and test a separate rename-only pilot on synthetic data. Require explicit confirmation of the exact reviewed batch. Reject incomplete scans, stale inputs and unexpected destinations. Bind the selected rename mode to the plan. Provide no deletion command.
 - [x] Journal pilot intent locally before each move and verify the result before marking it complete. Stop on a disconnect. Reconcile both paths before retrying. Test rollback in reverse order with the same conflict checks and separate approval.
-- [ ] After pilot verification, support coordinated groups, larger batches and separate action types. Recheck duplicate bytes against the retained copy before quarantine and stop on partial group moves.
+- [x] Prepare independent follow-up rename plans with progress estimates, checkpoints and separate rollback for each plan.
+- [ ] Support coordinated groups and separate action types. Recheck duplicate bytes against the retained copy before quarantine and stop on partial group moves.
 
 ## 4. Validate before scaling up
 
