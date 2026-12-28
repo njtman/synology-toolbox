@@ -59,6 +59,50 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(set(p.name for p in folder.iterdir()), {"source", "occupied"})
         self.assertNotEqual((folder / "source").read_bytes(), (folder / "occupied").read_bytes())
 
+    def test_single_writer_persists_and_rolls_back_without_probe(self):
+        def accept(prompt):
+            self.assertIn("SINGLE WRITER", prompt)
+            return confirm(prompt)
+
+        with pilot.locked(self.state) as db, patch.object(pilot, "exclusive", side_effect=AssertionError):
+            pilot.record(db, "probe", passed=False)
+            pilot.prepare(db, self.state, self.roots, 2, single_writer=True)
+            self.assertFalse(pilot.execute(db, self.state, False, lambda p: "yes"))
+            self.assertTrue(pilot.execute(db, self.state, False, accept))
+            self.assertEqual(self.target.read_bytes(), b"example 0")
+        with pilot.locked(self.state) as db, patch.object(pilot, "exclusive", side_effect=AssertionError):
+            self.assertTrue(pilot.execute(db, self.state, True, accept))
+            self.assertEqual(pilot.reconcile(db)[1], 0)
+            self.assertEqual(self.source.read_bytes(), b"example 0")
+
+    def test_single_writer_last_check_after_intent_in_both_directions(self):
+        original = pilot.record
+        def collide(db, kind, **fields):
+            original(db, kind, **fields)
+            if kind == "intent":
+                dest = self.source if fields["reverse"] else self.target
+                dest.write_bytes(b"late arrival")
+        with pilot.locked(self.state) as db:
+            pilot.prepare(db, self.state, self.roots, 1, single_writer=True)
+            for reverse in (False, True):
+                with patch.object(pilot, "record", collide), self.assertRaises(FileExistsError):
+                    pilot.execute(db, self.state, reverse, confirm)
+                occupied, start = (self.source, self.target) if reverse else (self.target, self.source)
+                self.assertEqual(occupied.read_bytes(), b"late arrival")
+                self.assertEqual(start.read_bytes(), b"example 0")
+                occupied.rename(self.month / f"unrelated-{reverse}")
+                self.assertTrue(pilot.execute(db, self.state, reverse, confirm))
+
+    def test_single_writer_refuses_dangling_link_and_unknown_target_state(self):
+        self.target.symlink_to(self.month / "missing")
+        with pilot.directory(self.month, (), self.device) as fd:
+            with self.assertRaises(FileExistsError):
+                pilot.single_writer_rename(fd, self.source.name, self.target.name)
+            with patch.object(pilot.os, "stat", side_effect=PermissionError), self.assertRaises(PermissionError):
+                pilot.single_writer_rename(fd, self.source.name, self.target.name)
+        self.assertTrue(self.target.is_symlink())
+        self.assertTrue(self.source.exists())
+
     def test_unsupported_exclusive_rename_reports_stage_without_fallback(self):
         folder = self.state / "scratch"
         folder.mkdir()

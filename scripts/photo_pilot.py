@@ -211,12 +211,7 @@ def position(fd, move, device, initial=False):
             "Missing file, unexpected companion or occupied destination")
     moved = names[0] == target.name
     absent = source.name if moved else target.name
-    try:
-        os.stat(absent, dir_fd=fd, follow_symlinks=False)
-    except FileNotFoundError:
-        pass
-    else:
-        raise ValueError("Both paths exist")
+    require_absent(fd, absent)
     sig, digest = file_info(fd, names[0], device)
     require(sig[:3] == move["sig"][:3] and (not initial or sig == move["sig"]),
             "File identity, size or timestamps changed")
@@ -224,6 +219,21 @@ def position(fd, move, device, initial=False):
         move["sha256"] = digest
     require(digest == move["sha256"], "File bytes changed")
     return moved, sig
+
+
+def require_absent(fd, name):
+    try:
+        os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    raise FileExistsError(errno.EEXIST, "Destination already exists", name)
+
+
+def single_writer_rename(fd, source, target):
+    # Only for an explicitly selected single-writer plan. The check and rename
+    # are separate operations, so a concurrent writer could still lose a file.
+    require_absent(fd, target)
+    os.rename(source, target, src_dir_fd=fd, dst_dir_fd=fd)
 
 
 def identity(roots):
@@ -264,9 +274,10 @@ def last(db, kind):
     return (row[0], json.loads(row[1])) if row else (0, None)
 
 
-def prepare(db, state, roots, limit):
+def prepare(db, state, roots, limit, single_writer=False):
     mount = identity(roots)
-    require(last(db, "probe")[1] == mount, "Complete the disposable probe on this mount first")
+    if not single_writer:
+        require(last(db, "probe")[1] == mount, "Exclusive mode requires a successful probe on this mount")
     previous, _ = last(db, "plan")
     if previous:
         old, count, pending, _ = replay(db)
@@ -288,7 +299,8 @@ def prepare(db, state, roots, limit):
         if len(moves) == limit:
             break
     require(moves and identity(roots) == mount, "No eligible files or mount changed")
-    plan = dict(mount=mount, inventory=report.parent.name, moves=moves, nonce=secrets.token_hex(12))
+    plan = dict(mount=mount, inventory=report.parent.name, moves=moves, nonce=secrets.token_hex(12),
+                mode="single-writer" if single_writer else "exclusive")
     record(db, "plan", plan=plan, digest=checksum(plan))
     print("Prepared only. No archive changes.")
     display(plan, range(len(moves)), False)
@@ -298,6 +310,7 @@ def replay(db):
     start, row = last(db, "plan")
     require(row and checksum(row["plan"]) == row["digest"], "Missing or damaged pilot plan")
     plan = row["plan"]
+    require(plan.get("mode", "exclusive") in ("single-writer", "exclusive"), "Unknown rename mode")
     require(1 <= len(plan["moves"]) <= 10, "Invalid plan size")
     sigs = [move["sig"] for move in plan["moves"]]
     count, pending = 0, None
@@ -354,6 +367,10 @@ def reconcile(db):
 
 
 def display(plan, order, reverse):
+    if plan.get("mode") == "single-writer":
+        print("Single-writer mode. A file created between the final check and rename could be overwritten.")
+    else:
+        print("Exclusive rename mode.")
     print("Mobile root", repr(plan["mount"]["roots"][0]))
     for i in order:
         move = plan["moves"][i]
@@ -370,6 +387,7 @@ def approve(prompt):
 
 def execute(db, state, reverse, ask=approve):
     plan, count, sigs = reconcile(db)
+    single_writer = plan.get("mode") == "single-writer"
     order = list(range(count-1, -1, -1) if reverse else range(count, len(sigs)))
     if not order:
         print("No pending operations in this direction.")
@@ -379,11 +397,14 @@ def execute(db, state, reverse, ask=approve):
         require(event_id <= last(db, "plan")[0] or not intent["reverse"],
                 "Finish rollback, rescan and prepare a new pilot")
         require(latest(state).parent.name == plan["inventory"], "Newer inventory. Review it first")
-        require(last(db, "probe")[1] == plan["mount"], "Missing matching share probe")
+        if not single_writer:
+            require(last(db, "probe")[1] == plan["mount"], "Missing matching share probe")
     direction = "ROLLBACK" if reverse else "APPLY"
     print(direction, len(order), "photo renames. Review every path.")
     display(plan, order, reverse)
     safety = "WRITERS PAUSED" if reverse else "BACKUP AND RESTORE VERIFIED WRITERS PAUSED"
+    if single_writer:
+        safety += " SINGLE WRITER"
     token = direction + " " + checksum([plan, order, sigs, direction])[:12] + " " + safety
     if ask(f"Type {token} to confirm, or press Enter to cancel: ") != token:
         print("Cancelled.")
@@ -401,7 +422,10 @@ def execute(db, state, reverse, ask=approve):
             record(db, "intent", index=i, reverse=reverse)
             require(scan.signature(os.stat(a, dir_fd=fd, follow_symlinks=False)) == tuple(sigs[i]),
                     "Source changed before rename")
-            exclusive(fd, a, b)
+            if single_writer:
+                single_writer_rename(fd, a, b)
+            else:
+                exclusive(fd, a, b)
             moved, sig = position(fd, move, device)
             require(moved != reverse, "Rename did not reach expected path")
         verify_mount(plan)
@@ -422,7 +446,7 @@ def run_probe(db, roots, ask=approve):
     require(identity(roots) == mount, "Mount changed")
     record(db, "probe", passed=False)
     require(rename_support(base) != "unsupported",
-            "This mount reports no exclusive rename support. Pilot blocked")
+            "This mount reports no exclusive rename support. Exclusive mode blocked")
     print("Creating disposable directory", flush=True)
     folder.mkdir(mode=0o700)
     probe(folder, mount["share"][0])
@@ -442,10 +466,12 @@ def main():
         p.add_argument("--other", required=True, type=Path)
         if mode == "prepare":
             p.add_argument("--limit", default=10, type=int, choices=range(1, 11))
+            p.add_argument("--single-writer", action="store_true",
+                           help="Use a non-atomic destination check and ordinary rename in both directions")
     for mode in ("status", "apply", "rollback"):
         sub.add_parser(mode)
     args = parser.parse_args()
-    require(sys.platform == "darwin", "Requires macOS exclusive renames")
+    require(sys.platform == "darwin", "Requires macOS")
     if args.command == "diagnose":
         print(json.dumps(diagnose_probe(args.folder), indent=2))
         return
@@ -457,7 +483,7 @@ def main():
             if args.command == "probe":
                 run_probe(db, roots)
             else:
-                prepare(db, state, roots, args.limit)
+                prepare(db, state, roots, args.limit, single_writer=args.single_writer)
         elif args.command == "status":
             plan, count, _ = reconcile(db)
             print(f"Verified {count}/{len(plan['moves'])} at proposed names.")
@@ -472,5 +498,5 @@ if __name__ == "__main__":
     except (OSError, ValueError, RuntimeError, sqlite3.Error, KeyError, TypeError,
             AttributeError, EOFError, KeyboardInterrupt, subprocess.SubprocessError) as exc:
         if len(sys.argv) > 1 and sys.argv[1] in ("probe", "diagnose"):
-            sys.exit(f"Stopped: {exc}. No archive renames. Do not prepare or apply after a failed probe.")
+            sys.exit(f"Stopped: {exc}. No archive renames. Exclusive mode requires a successful probe.")
         sys.exit(f"Stopped: {exc}. Keep pilot.sqlite. If interrupted, check status before retrying.")
