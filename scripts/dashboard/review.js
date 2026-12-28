@@ -6,7 +6,7 @@ byId("data").remove();
 const files = snapshot.files;
 const labels = {
   keep: "Keep", rename: "Rename", move: "Move", reunite: "Reunite",
-  quarantine: "Quarantine", review: "Review"
+  associate: "Associate", quarantine: "Quarantine", review: "Review"
 };
 const roots = ["Mobile Backup", "Other"];
 const number = new Intl.NumberFormat("en-US").format;
@@ -29,6 +29,8 @@ let sort = "";
 let direction = 1;
 
 const guidance = {
+  "AAE original on hold": "The likely original is under review or proposed for quarantine. Leave the sidecar in place.",
+  "AAE destination conflict": "Another file occupies or claims the proposed sidecar name. Keep the original edit file in place.",
   "missing or uncertain capture month": "Check the recorded dates against the original on your phone. If you cannot confirm the month, defer the file. A copy date may reflect the backup.",
   "missing year/month folder": "Confirm the capture date and look for an existing month folder in the mobile library. Defer if the folder is absent or empty in the saved inventory.",
   "ambiguous year/month folder": "Multiple folders match this month. Check which device and folder should receive this file before choosing a destination.",
@@ -56,7 +58,8 @@ function advice(reason) {
 function loadDecisions() {
   try {
     const saved = JSON.parse(localStorage.getItem(storageKey) || "[]");
-    deferred = new Set(saved.filter(i => Number.isInteger(i) && files[i]?.action === "review"));
+    deferred = new Set(saved.filter(i => Number.isInteger(i) &&
+      (files[i]?.action === "review" || files[i]?.association)));
     persistent = true;
   } catch {
     persistent = false;
@@ -65,7 +68,7 @@ function loadDecisions() {
 
 function decide(items, defer) {
   for (const file of items) {
-    if (file.action !== "review") continue;
+    if (file.action !== "review" && !file.association) continue;
     if (defer) deferred.add(file.index);
     else deferred.delete(file.index);
   }
@@ -84,10 +87,11 @@ function storageMessage() {
 }
 
 function updateQueue() {
-  const pending = (totals.get("review")?.count || 0) - deferred.size;
+  const held = [...deferred].filter(i => files[i].action === "review").length;
+  const pending = (totals.get("review")?.count || 0) - held;
   const scope = byId("scope");
   scope.options[0].text = "Pending · " + number(pending);
-  scope.options[1].text = "Deferred · " + number(deferred.size);
+  scope.options[1].text = "Deferred · " + number(held);
   const label = scope.value === "pending" ? "Defer" : "Return to pending";
   byId("bulk").textContent = label + " (" + number(matches.length) + " matching)";
   byId("bulk").disabled = matches.length === 0;
@@ -145,7 +149,7 @@ for (const [index, file] of files.entries()) {
   file.reasons = [...new Set(file.reasons || [])];
   file.live = Boolean(file.partner || file.reasons.some(reason =>
     reason.startsWith("identifier ") || reason === "unpaired still image time"));
-  file.search = [file.path, file.destination, file.retained, file.partner].join("\n").normalize().toLowerCase();
+  file.search = [file.path, file.destination, file.retained, file.partner, ...(file.association || [])].join("\n").normalize().toLowerCase();
   if (file.group) {
     if (!groups.has(file.group)) groups.set(file.group, []);
     groups.get(file.group).push(file);
@@ -334,6 +338,7 @@ function renderPage() {
     const extra = file.group ? "Group " + file.group + " · " + roots[file.root] : file.path.slice(0,file.path.lastIndexOf("/"));
     add(current, "small", extra);
     if (file.mismatch) add(current, "small", "Folder " + file.mismatch.current + " · Capture " + file.month, "warning");
+    if (file.association) add(current, "small", "Linked AAE proposal");
     add(add(row, "td"), "span", deferred.has(file.index) ? "Deferred" : labels[file.action], "badge " + file.action);
     const proposal = add(row, "td");
     if (file.action === "review") {
@@ -404,6 +409,24 @@ function inspect(file) {
     }
   }
   if (file.destination) section(file.action === "review" ? "Blocked destination" : "Proposed path", file.destination);
+  if (file.association) {
+    const members = file.association.map(path => pathIndex.get(path));
+    const held = deferred.has(file.index);
+    section("Coordinated AAE proposal", "One camera number and timing match survived the checks. A timezone may be inferred. This does not prove ownership. Review these files together.");
+    for (const [index, member] of members.entries()) {
+      if (member === file) continue;
+      const role = ["Edit sidecar", "Likely original", "Live Photo companion"][index];
+      linked(member.path, role + " · " + labels[member.action]);
+      if (member.destination) section(role + " proposed path", member.destination);
+    }
+    const button = add(details, "button", held ? "Restore linked proposal" : "Defer linked proposal", "decision");
+    add(details, "small", storageMessage() + " Linked files stay visible with their action.");
+    button.onclick = () => {
+      decide(members, !held);
+      historyStack.pop();
+      inspect(file);
+    };
+  }
   if (file.retained) section("Quarantine proposal", "The quarantine folder will be chosen before any moves.");
   if (file.group) {
     add(details, "h3", "Verified duplicates · Group " + file.group);

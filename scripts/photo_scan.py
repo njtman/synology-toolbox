@@ -375,6 +375,7 @@ class Classification:
         self.errors = []
         self.skipped = Counter()
         self.months = defaultdict(set)
+        self.associations = None
 
     def propose(self):
         names = defaultdict(list)
@@ -506,6 +507,8 @@ class Classification:
                        counts=counts, bytes_by_action=sizes, skipped=self.skipped,
                        verified_duplicate_groups=len({i["sha256"] for i in self.items
                                                       if i.get("verified")}))
+        if self.associations is not None:
+            summary["aae_associations"] = self.associations
         write_json(output / "private.json", dict(summary=summary, errors=self.errors, files=self.items))
         write_json(output / "summary.json", summary)
         return summary
@@ -762,7 +765,7 @@ def audit_folders(items, mobile=None):
     return summary, mismatches
 
 
-def reclassify(report, mobile=None):
+def reclassify(report, mobile=None, associate=False):
     data = read_report(report)
     result = Classification()
     result.skipped.update(data["summary"]["skipped"])
@@ -786,6 +789,12 @@ def reclassify(report, mobile=None):
         raise ValueError("Supply the original --mobile path for this report")
     result.months = recorded_months(result.items, mobile)
     result.propose()
+    if associate:
+        from photo_aae import propose_associations, saved_details
+        try:
+            result.associations = propose_associations(result, saved_details(report))
+        except (TypeError, KeyError, AttributeError) as exc:
+            raise ValueError("Incomplete or incompatible AAE diagnostic") from exc
     output = Path(tempfile.mkdtemp(prefix="offline-", dir=report.parent))
     summary = result.report(output, offline=True)
     print(json.dumps(summary, indent=2))
@@ -1055,6 +1064,8 @@ def run(roots, state):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mobile", type=Path, help="Mobile Backup folder")
+    parser.add_argument("--associate", action="store_true",
+                        help="Include saved AAE timing leads with --reclassify")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--other", type=Path, help="Sibling Other folder")
     mode.add_argument("--check-layout", action="store_true",
@@ -1070,6 +1081,8 @@ def main():
     mode.add_argument("--audit-folders", action="store_true",
                       help="Compare existing mobile folders with saved capture months offline")
     args = parser.parse_args()
+    if args.associate and not args.reclassify:
+        parser.error("--associate requires --reclassify")
     if (args.other or args.check_layout) and not args.mobile:
         parser.error("--mobile is required for scans and layout checks")
     os.umask(0o077)
@@ -1103,7 +1116,7 @@ def main():
                 print(json.dumps(pair_summary(read_report(report)["files"]), indent=2))
                 return 0
             if args.reclassify:
-                return reclassify(report, args.mobile)
+                return reclassify(report, args.mobile, args.associate)
         mobile = Path(os.path.abspath(args.mobile.expanduser()))
         if args.check_layout:
             print(json.dumps(check_layout(report, mobile), indent=2))

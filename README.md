@@ -89,6 +89,23 @@ This reads the same local snapshot as the dashboard and prints aggregate counts.
 
 The two supported numbered forms are `IMG_0851 (2)O.aae` and `IMG_O0851 (2).aae`. The diagnostic counts candidates with the same copy number separately. Copy numbers may have been assigned independently. The lookup retains all candidates for that camera number. The ten most frequent unmatched patterns mask digits and letters other than the camera prefix and O/o.
 
+### Include AAE association proposals
+
+After running the [AAE diagnostic](#inspect-aae-metadata) with clock gaps, run these commands offline.
+
+```sh
+python3 scripts/photo_scan.py --reclassify --associate
+python3 scripts/photo_scan.py --dashboard
+```
+
+This option uses the newest saved AAE diagnostic under the same scan, including earlier offline snapshots. It requires a complete set of parsed sidecars and checks candidate paths and copy numbers against the inventory. Plain `--reclassify` omits associations. Each new snapshot has its own browser deferrals.
+
+The `aae_associations` summary separates unopposed timing leads, proposed associations, blocked leads and unresolved sidecars. The classifier keeps unresolved sidecars in review. It also holds proposals for sidecars with other review reasons, originals under review or proposed for quarantine, and occupied or contested destinations.
+
+Select **Associate** to inspect each proposed sidecar. Its proposed filename uses the original's final stem and the sidecar's existing extension, preserving extension case. For example, if `IMG_1234 (2).HEIC` becomes `IMG_1234.HEIC`, the proposal places `IMG_1234 (2)O.aae` beside it as `IMG_1234.aae`. The O marker is removed only in the proposed path. A timing match is a hypothesis. No files are moved or approved.
+
+Open any linked file to inspect its proposed companions. **Defer linked proposal** marks the original, sidecar and any Live Photo partner together in this browser. They remain visible under their original actions with a Deferred badge. **Restore linked proposal** clears the group deferral. Neither button changes the saved inventory.
+
 ### Inspect AAE metadata
 
 Run the [AAE diagnostic](scripts/photo_aae.py) on five temporary examples, including a deliberately malformed file.

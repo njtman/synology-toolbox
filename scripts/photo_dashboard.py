@@ -29,7 +29,7 @@ def dashboard_data(data):
     for item in files:
         row = {name: item[name] for name in (
             "path", "root", "size", "ext", "month", "action", "destination",
-            "reasons", "related", "retained", "partner", "preserved_suffix"
+            "reasons", "related", "retained", "partner", "preserved_suffix", "association"
         ) if item.get(name) is not None}
         if item.get("verified"):
             row["group"] = groups.setdefault(item["sha256"], len(groups) + 1)

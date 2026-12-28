@@ -21,7 +21,7 @@ h1,h2,h3 { color:var(--ink); margin:0 }
 h1 { font-size:31px; letter-spacing:-1.1px }
 #total { font-size:16px; color:var(--ink); font-weight:600 }
 .card { background:white; border:1px solid var(--line); border-radius:12px; box-shadow:0 2px 3px #1c365006; padding:18px 21px; min-width:0 }
-#actions { display:grid; grid-template-columns:repeat(6,1fr); gap:5px }
+#actions { display:grid; grid-template-columns:repeat(7,1fr); gap:5px }
 #actions button { padding:9px 14px; text-align:left; border-radius:8px; border:1px solid transparent }
 #actions button:hover,#actions button[aria-pressed=true] { background:var(--tint); border-color:var(--accent) }
 #actions span,.badge { display:inline-flex; align-items:center; gap:7px; font-size:13px; font-weight:550 }
@@ -35,6 +35,7 @@ small,footer { color:var(--muted); font-size:12px }
 .review { --accent:#da8c19; --tint:#fff5dc }
 .move { --accent:#159583; --tint:#e2f7f2 }
 .reunite { --accent:#8761cd; --tint:#f2ecff }
+.associate { --accent:#007879; --tint:#e1f7f5 }
 .quarantine { --accent:#ce5f6a; --tint:#fcebed }
 .toolbar { margin:22px 0 15px; border-bottom:1px solid var(--line); flex-wrap:wrap }
 nav { gap:25px; flex-wrap:wrap }

@@ -449,7 +449,7 @@ def timing_match(row):
     return "fractional" if quarter % 4 else "match"
 
 
-def uniqueness_summary(details):
+def evaluate_leads(details):
     claims = Counter()
     unresolved = Counter()
     leads = []
@@ -504,12 +504,13 @@ def uniqueness_summary(details):
                     reasons.add("reference_conflict_or_unresolved")
                 if scan.key(row["path"]) in refs:
                     unresolved[scan.key(row["path"])] -= 1
-            leads.append((scan.key(row["path"]), reasons))
+            leads.append((item["path"], row["path"], reasons))
         counts[outcome] += 1
         outcomes[outcome] += 1
 
-    clear = 0
-    for path, reasons in leads:
+    clear = {}
+    for sidecar, original, reasons in leads:
+        path = scan.key(original)
         if claims[path] > 1:
             reasons.add("shared_timing_match")
         if unresolved[path]:
@@ -517,26 +518,92 @@ def uniqueness_summary(details):
         if reasons:
             holds.update(reasons)
         else:
-            clear += 1
-    return dict(offline=True, sidecars=len(details), outcomes=outcomes, by_group=groups,
+            clear[sidecar] = original
+    summary = dict(offline=True, sidecars=len(details), outcomes=outcomes, by_group=groups,
                 shared_targets=sum(n > 1 for n in claims.values()),
-                one_match_holds=holds, held_one_match=len(leads) - clear,
-                unopposed_timing_leads=clear)
+                one_match_holds=holds, held_one_match=len(leads) - len(clear),
+                unopposed_timing_leads=len(clear))
+    return summary, clear
 
 
-def offline_details(state):
-    source = inventory_source(state)
+def uniqueness_summary(details):
+    return evaluate_leads(details)[0]
+
+
+def saved_details(inventory):
+    # Reclassification creates sibling snapshots. Only reuse evidence under this scan.
     reports = []
-    for folder in source.parent.glob("aae-*"):
+    parents = [inventory.parent]
+    parents.extend(p for p in inventory.parent.glob("offline-*")
+                   if not p.is_symlink() and p.is_dir())
+    for folder in (p for parent in parents for p in parent.glob("aae-*")):
         if folder.is_symlink() or not folder.is_dir():
             continue
         report = folder / "aae-private.json"
         if not report.is_symlink() and report.is_file():
             reports.append(report)
     if not reports:
-        raise ValueError("No AAE diagnostic alongside the latest inventory")
+        raise ValueError("No AAE diagnostic for this inventory")
     latest = max(reports, key=lambda p: p.stat().st_mtime_ns)
     return json.loads(latest.read_text())
+
+
+def propose_associations(plan, details):
+    by_path = {str(item["path"]): item for item in plan.items}
+    sidecars = {path for path, item in by_path.items() if item["ext"] == "aae"}
+    if (len(details) != len(sidecars) or {d["path"] for d in details} != sidecars
+            or any(d["status"] != "parsed" for d in details)):
+        raise ValueError("Expected a complete AAE diagnostic for this inventory")
+    media = defaultdict(set)
+    reserved = set(plan.occupied)
+    for path, item in by_path.items():
+        if item["ext"] in scan.PHOTOS | scan.VIDEOS:
+            media[scan.COPY.sub("", scan.companion_stem(item))].add(path)
+        if item.get("destination"):
+            reserved.add(scan.key(item["destination"]))
+    for entry in details:
+        hint = scan.aae_camera_hint(entry["path"])
+        if not hint:
+            continue
+        rows = entry["camera_candidates"]
+        expected = media[hint[1]]
+        if len(rows) != len(expected) or {r["path"] for r in rows} != expected:
+            raise ValueError("AAE candidate paths differ from this inventory")
+        for row in rows:
+            same = hint[1] != hint[2] and scan.companion_stem(by_path[row["path"]]) == hint[2]
+            if same != row["same_copy"]:
+                raise ValueError("AAE copy evidence differs from this inventory")
+
+    _, leads = evaluate_leads(details)
+    proposals = defaultdict(list)
+    blocked = Counter()
+    for source, original in leads.items():
+        sidecar, asset = by_path[source], by_path[original]
+        if sidecar["reasons"] != ["preserve edit sidecar"]:
+            blocked["sidecar_hold"] += 1
+            continue
+        if asset["action"] not in {"keep", "rename", "move", "reunite"}:
+            blocked["original_" + asset["action"]] += 1
+            sidecar["reasons"].append("AAE original on hold")
+            sidecar["related"] = [asset["path"]]
+            continue
+        target = asset.get("destination", asset["path"]).with_suffix(sidecar["path"].suffix)
+        proposals[scan.key(target)].append((sidecar, asset, target))
+    for key, group in proposals.items():
+        for sidecar, asset, target in group:
+            if key in reserved or len(group) > 1:
+                blocked["destination_conflict"] += 1
+                sidecar["reasons"].append("AAE destination conflict")
+                sidecar["related"] = [asset["path"]]
+                continue
+            members = [sidecar, asset]
+            if asset.get("partner"):
+                members.append(by_path[str(asset["partner"])])
+            sidecar.update(action="associate", destination=target, reasons=[])
+            for member in members:
+                member["association"] = [i["path"] for i in members]
+    return dict(unopposed=len(leads), proposed=len(leads) - sum(blocked.values()),
+                blocked=blocked, unresolved=len(details) - len(leads))
 
 
 def inspect_inventory(roots, state):
@@ -602,7 +669,7 @@ def main():
     if args.offsets or args.uniqueness:
         if args.demo or args.mobile or args.other:
             parser.error("Offline checks run alone without archive paths")
-        details = offline_details(Path.home() / "Library/Application Support/SynologyPhotoScan")
+        details = saved_details(inventory_source(Path.home() / "Library/Application Support/SynologyPhotoScan"))
         summary = uniqueness_summary(details) if args.uniqueness else offset_summary(details)
     elif args.demo:
         if args.mobile or args.other:
