@@ -63,9 +63,22 @@ python3 scripts/photo_pilot.py next --limit 100
 
 This command makes no archive changes. It inherits the prior roots and rename mode, checks the last plan against the share, excludes all previously completed plans in this chain and verifies up to 100 new candidates. It reports how many independent files passed the inventory filters before live checks. Other proposed renames may involve potential companions or need different handling. A new scan, a changed mount or a partially applied plan blocks continuation.
 
-Review the displayed paths. Run `python3 scripts/photo_pilot.py apply` separately to approve the exact plan, then `python3 scripts/photo_pilot.py status` to verify it. Each phase estimates its own remaining time. Check the results in Synology Photos before increasing the limit. A follow-up plan can include up to 1,000 files, divided into groups of 100 with one initial approval. Each move has its own durable journal entry. A restart requires fresh confirmation for the remainder.
+Review the displayed paths. Run `python3 scripts/photo_pilot.py apply` separately to approve the exact plan, then `python3 scripts/photo_pilot.py status` to verify it. Each phase estimates its own remaining time. Check the results in Synology Photos before increasing the limit. The --limit option accepts up to 1,000 files, divided into groups of 100 with one initial approval. Each move has its own durable journal entry. A restart requires fresh confirmation for the remainder.
 
 Rollback affects only the active plan, including all its completed groups. To go further back, first roll back the current plan and check status. Then run `python3 scripts/photo_pilot.py previous` to verify and select the preceding completed plan. This selection makes no archive changes. A separate rollback approval is required for each plan. You can also use `previous` to leave an unapplied follow-up plan. Keep the same inventory throughout the chain.
+
+### Overnight standalone renames
+
+After verifying a smaller follow-up plan, you can explicitly select every remaining eligible independent rename from the same inventory. Keep the Mac plugged in with the lid open and the share connected. Pause other writers until verification finishes. Run these from the repository on the Mac.
+
+```sh
+caffeinate -i python3 scripts/photo_pilot.py next --all &&
+  caffeinate -i python3 scripts/photo_pilot.py apply
+```
+
+The first command prepares a plan without renaming photos. The second rechecks the plan and waits for typed confirmation before making changes. Review the full private text list at the printed path. Only a preview appears in the terminal for large plans. One approval covers the exact plan, broken into groups of 100. Each phase has a separate progress bar and ETA. The Mac stays awake during idle time while the commands run.
+
+After completion, run `caffeinate -i python3 scripts/photo_pilot.py status`. The single-writer limitation applies in both directions. Rollback covers the entire applied portion of this plan, leaving earlier plans intact.
 
 ## If interrupted
 

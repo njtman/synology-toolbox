@@ -16,6 +16,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 import photo_scan as scan
@@ -277,8 +278,17 @@ def last(db, kind):
 def progress(label, done, total, started):
     elapsed = time.monotonic() - started
     eta = elapsed * (total - done) / done if done else None
-    remaining = f"{eta:.0f}s" if eta is not None else "estimating"
-    print(f"{label} {done}/{total} · elapsed {elapsed:.0f}s · remaining {remaining}", flush=True)
+    def duration(seconds):
+        hours, rest = divmod(round(seconds), 3600)
+        return f"{hours}:{rest//60:02}:{rest%60:02}"
+    remaining = duration(eta) if eta is not None else "estimating"
+    if sys.stdout.isatty():
+        fill = 16 * done // total
+        bar = "#" * fill + "-" * (16 - fill)
+        print(f"\r\033[K{label} [{bar}] {done}/{total} {duration(elapsed)} ETA {remaining}",
+              end="\n" if done == total else "", flush=True)
+    elif done % 100 == 0 or done == total:
+        print(f"{label} {done}/{total} · elapsed {duration(elapsed)} · remaining {remaining}", flush=True)
 
 
 def completed_sources(db, ancestor, mount, inventory):
@@ -344,7 +354,8 @@ def prepare(db, state, roots, limit, single_writer=False, advance=False):
     data = scan.read_report(report)
     require(data.get("mount") == mount, "Run a fresh scan with these exact roots and the updated scanner")
     maximum = 1000 if advance else 10
-    require(1 <= limit <= maximum, f"Choose between one and {maximum} renames")
+    require((advance and limit is None) or (limit is not None and 1 <= limit <= maximum),
+            f"Choose between one and {maximum} renames")
     restored = {}
     if previous and report.parent.name == old["inventory"]:
         require(old["mount"] == mount, "Previous pilot used a different mount")
@@ -359,6 +370,9 @@ def prepare(db, state, roots, limit, single_writer=False, advance=False):
     print(f"{len(completed)} previously applied · {len(eligible)} eligible before live checks")
     selected = eligible[:limit]
     require(selected, "No further independent renames in this inventory")
+    for field in ("source", "target"):
+        require(len({scan.key(m[field]) for m in selected}) == len(selected),
+                "Duplicate source or destination in selected plan")
     started = time.monotonic()
     progress("Checking", 0, len(selected), started)
     for move in selected:
@@ -382,9 +396,11 @@ def prepare(db, state, roots, limit, single_writer=False, advance=False):
                 mode="single-writer" if single_writer else "exclusive")
     if parent:
         plan["parent"] = parent
+    if limit is None:
+        plan["all_eligible"] = True
     record(db, "plan", plan=plan, digest=checksum(plan))
     print("Prepared only. No archive changes.")
-    display(plan, range(len(moves)), False)
+    display(plan, range(len(moves)), False, state)
 
 
 def replay(db, start=None):
@@ -398,7 +414,9 @@ def replay(db, start=None):
     plan = row["plan"]
     require(plan.get("mode", "exclusive") in ("single-writer", "exclusive"), "Unknown rename mode")
     require(0 <= plan.get("parent", 0) < start, "Invalid plan history")
-    require(1 <= len(plan["moves"]) <= (1000 if plan.get("parent") else 10), "Invalid plan size")
+    maximum = 1000 if plan.get("parent") else 10
+    require(plan["moves"] and (len(plan["moves"]) <= maximum or
+            (plan.get("parent") and plan.get("all_eligible") is True)), "Invalid plan size")
     sigs = [move["sig"] for move in plan["moves"]]
     count, pending = 0, None
     for kind, raw in db.execute("SELECT kind,payload FROM events WHERE id>? ORDER BY id", (start,)):
@@ -477,18 +495,32 @@ def previous_plan(db):
     print(f"Earlier plan selected, {done} applied. No archive changes.")
 
 
-def display(plan, order, reverse):
+def display(plan, order, reverse, state):
     if plan.get("mode") == "single-writer":
         print("Single-writer mode. A file created between the final check and rename could be overwritten.")
     else:
         print("Exclusive rename mode.")
     print("Mobile root", repr(plan["mount"]["roots"][0]))
-    for i in order:
+    def line(i):
         move = plan["moves"][i]
         a, b = move["source"], move["target"]
         if reverse:
             a, b = b, a
-        print(f"  {a!r} -> {b!r}")
+        return f"  {a!r} -> {b!r}"
+    if plan.get("all_eligible") and len(order) > 10:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=state,
+                                         prefix="rename-review-", suffix=".txt", delete=False) as out:
+            print("Rollback" if reverse else "Forward", len(order), "files", file=out)
+            print("Mobile root", repr(plan["mount"]["roots"][0]), file=out)
+            for i in order:
+                print(line(i), file=out)
+        print(f"Full private list of {len(order)} paths: {out.name}")
+        print("Preview of first and last three:")
+        for i in [*order[:3], *order[-3:]]:
+            print(line(i))
+    else:
+        for i in order:
+            print(line(i))
 
 
 def approve(prompt):
@@ -512,7 +544,7 @@ def execute(db, state, reverse, ask=approve):
             require(last(db, "probe")[1] == plan["mount"], "Missing matching share probe")
     direction = "ROLLBACK" if reverse else "APPLY"
     print(direction, len(order), "photo renames. Review every path.")
-    display(plan, order, reverse)
+    display(plan, order, reverse, state)
     safety = "WRITERS PAUSED" if reverse else "BACKUP AND RESTORE VERIFIED WRITERS PAUSED"
     if single_writer:
         safety += " SINGLE WRITER"
@@ -526,7 +558,8 @@ def execute(db, state, reverse, ask=approve):
     started = time.monotonic()
     for n, i in enumerate(order, 1):
         if (n - 1) % 100 == 0:
-            print(f"{direction} batch {(n-1)//100+1}/{(len(order)+99)//100}", flush=True)
+            print(f"{direction} batch {(n-1)//100+1}/{(len(order)+99)//100}",
+                  end="\r" if sys.stdout.isatty() else "\n", flush=True)
         move = plan["moves"][i]
         with opened(plan, move) as fd:
             require(position(fd, move, device) == (reverse, sigs[i]), "Unexpected pre-move state")
@@ -585,7 +618,9 @@ def main():
             p.add_argument("--single-writer", action="store_true",
                            help="Use a non-atomic destination check and ordinary rename in both directions")
     follow = sub.add_parser("next", help="Verify the previous plan and prepare more independent renames")
-    follow.add_argument("--limit", default=100, type=int, help="Maximum files in this plan (1–1000)")
+    size = follow.add_mutually_exclusive_group()
+    size.add_argument("--limit", default=100, type=int, help="Maximum files in this plan (1–1000)")
+    size.add_argument("--all", action="store_true", help="Prepare all remaining eligible standalone renames")
     sub.add_parser("previous", help="Select the preceding plan after reversing the current one")
     sub.add_parser("summary", help="Show remaining rename counts offline without checking the share")
     for mode in ("status", "apply", "rollback"):
@@ -609,14 +644,14 @@ def main():
                 prepare(db, state, roots, args.limit, single_writer=args.single_writer)
         elif args.command == "next":
             plan = replay(db)[0]
-            prepare(db, state, verify_mount(plan), args.limit,
+            prepare(db, state, verify_mount(plan), None if args.all else args.limit,
                     single_writer=plan.get("mode") == "single-writer", advance=True)
         elif args.command == "previous":
             previous_plan(db)
         elif args.command == "status":
             plan, count, _ = reconcile(db)
             print(f"Verified {count}/{len(plan['moves'])} at proposed names.")
-            display(plan, range(len(plan["moves"])), False)
+            display(plan, range(len(plan["moves"])), False, state)
         else:
             execute(db, state, args.command == "rollback")
 

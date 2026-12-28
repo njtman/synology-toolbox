@@ -52,6 +52,44 @@ class PilotTests(unittest.TestCase):
         pilot.record(db, "probe", **self.data["mount"])
         pilot.prepare(db, self.state, self.roots, limit)
 
+    def test_all_above_limit_is_prepare_only_and_cancelable(self):
+        for n in range(12, 1012):
+            parent = self.month.parent / f"{n//100+1:02}"
+            parent.mkdir(exist_ok=True)
+            path = parent / f"IMG_{n:04} (1).HEIC"
+            path.write_bytes(f"example {n}".encode())
+            tags = {"ExifIFD:DateTimeOriginal": f"2022:{parent.name}:12 12:00:00"}
+            self.data["files"].append(dict(self.data["files"][0], path=str(path), tags=tags,
+                destination=str(parent / f"IMG_{n:04}.HEIC"), sig=pilot.scan.signature(path.stat())))
+        self.data["summary"]["files"] = len(self.data["files"])
+        self.data["files"][-1]["verified"] = True
+        self.report.write_text(json.dumps(self.data))
+        with pilot.locked(self.state) as db:
+            pilot.prepare(db, self.state, self.roots, 10, single_writer=True)
+            pilot.execute(db, self.state, False, confirm)
+        with patch.object(Path, "home", return_value=self.state), \
+                patch.object(pilot, "locked", return_value=pilot.locked(self.state)), \
+                patch.object(pilot, "latest", return_value=self.report), \
+                patch.object(sys, "argv", ["photo_pilot.py", "next", "--all"]), \
+                patch.object(pilot.os, "umask"), patch.object(pilot.os, "rename", side_effect=AssertionError):
+            # CLI resolves its private report directory relative to Path.home().
+            (self.state / "Library/Application Support/SynologyPhotoScan").mkdir(parents=True)
+            pilot.main()
+        review, = self.state.rglob("rename-review-*.txt")
+        self.assertEqual(review.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(review.read_text().count(" -> "), 1001)
+        self.assertNotIn("IMG_0000", review.read_text())
+        self.assertNotIn("IMG_1011", review.read_text())
+        with pilot.locked(self.state) as db:
+            plan, done, _, _ = pilot.replay(db)
+            self.assertTrue(plan["all_eligible"])
+            self.assertEqual(len(plan["moves"]), 1001)
+            self.assertEqual(done, 0)
+            self.assertFalse(pilot.execute(db, self.state, False, lambda prompt: ""))
+            self.assertEqual(pilot.replay(db)[1], 0)
+            self.assertTrue(self.target.exists())
+            self.assertTrue(all(Path(i["path"]).exists() for i in self.data["files"][10:]))
+
     def test_summary_offline_across_plans_and_rollback(self):
         self.data["files"][-1]["verified"] = True
         self.report.write_text(json.dumps(self.data))
