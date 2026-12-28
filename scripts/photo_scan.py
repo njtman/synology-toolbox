@@ -924,9 +924,9 @@ def aae_camera_hint(path):
     if stem.startswith("IMG_O"):
         stem = stem.replace("IMG_O", "IMG_", 1)
         pattern = "prefix_O"
-    elif COPY.sub("", stem).endswith("O"):
-        stem = stem.replace("O", "", 1)
-        pattern = "copy_before_O" if path.stem.endswith(")O") else "suffix_O"
+    elif stem.endswith("O"):
+        stem = stem[:-1]
+        pattern = "copy_before_O" if COPY.search(stem) else "suffix_O"
     else:
         return None
     base = COPY.sub("", stem)

@@ -112,23 +112,30 @@ class InvestigationTests(unittest.TestCase):
                      "IMG_O0851O.aae", "IMG_0851O.jpg", "OTHER_0851O.aae"):
             self.assertIsNone(scanner.aae_camera_hint(name))
 
-    def test_copy_number_before_and_after_capital_o(self):
-        files = [item("IMG_0123 (2)O.aae"), item("IMG_0123O (2).AAE"),
+    def test_copy_number_with_prefix_or_final_capital_o(self):
+        files = [item("IMG_0123 (2)O.aae"),
                  item("IMG_O0123 (3).AAE"), item("IMG_0123 (10)O.aae"),
                  item("one/IMG_0123 (2).HEIC"), item("two/IMG_0123 (2).jpg"),
                  item("IMG_0123 (3).mov"), item("IMG_0123.jpg"),
                  item("personal-4567.aae")]
         result = scanner.sidecar_candidates(files)
         self.assertEqual(result["capital_O_patterns"],
-                         {"copy_before_O": 2, "suffix_O": 1, "prefix_O": 1})
-        self.assertEqual(result["same_copy_number"], {"multiple_files": 2, "one_file": 1, "none": 1})
-        self.assertEqual(result["candidate_outcomes"], {"multiple_possible_originals": 4, "no_match": 1})
+                         {"copy_before_O": 2, "prefix_O": 1})
+        self.assertEqual(result["same_copy_number"], {"multiple_files": 1, "one_file": 1, "none": 1})
+        self.assertEqual(result["candidate_outcomes"], {"multiple_possible_originals": 3, "no_match": 1})
         self.assertEqual(result["unmatched_patterns"], {"????o???-####": 1})
         self.assertNotIn("personal", json.dumps(result))
 
+    def test_o_between_camera_and_copy_numbers_is_not_a_marker(self):
+        name = "IMG_8800O (2).aae"
+        self.assertIsNone(scanner.aae_camera_hint(name))
+        result = scanner.sidecar_candidates([item(name), item("IMG_8800 (2).HEIC")])
+        self.assertEqual(result["candidate_outcomes"], {"no_match": 1})
+        self.assertEqual(result["capital_O_patterns"], {})
+
     def test_capital_o_reused_names_and_pairs(self):
         files = [item("IMG_O0123.aae"), item("year1/IMG_0123.jpg"), item("year2/IMG_0123 (1).jpg"),
-                 item("IMG_0456O (2).AAE"), item("IMG_0456.heic", partner="/secret/IMG_0456.mov"),
+                 item("IMG_0456 (2)O.AAE"), item("IMG_0456.heic", partner="/secret/IMG_0456.mov"),
                  item("IMG_0456.mov", partner="/secret/IMG_0456.heic"), item("IMG_0001O.aae")]
         result = scanner.sidecar_candidates(files)
         self.assertEqual(result["candidate_outcomes"], {
