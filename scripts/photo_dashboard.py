@@ -42,7 +42,7 @@ def dashboard_data(data):
                 skipped=sum(summary["skipped"].values()))
 
 
-def render_dashboard(report, data):
+def render_dashboard(report, data, mismatches=None):
     payload = dashboard_data(data)
     payload["timestamp"] = dt.datetime.fromtimestamp(report.stat().st_mtime).isoformat()
     # Paths may contain HTML, including a literal closing script tag.
@@ -52,7 +52,10 @@ def render_dashboard(report, data):
     html = (assets / "index.html").read_text(encoding="utf-8")
     html = html.replace("/*STYLES*/", (assets / "style.css").read_text(encoding="utf-8"))
     html = html.replace("/*SCRIPT*/", (assets / "review.js").read_text(encoding="utf-8"))
-    html = html.replace("<!--DATA-->", encoded).replace("<!--SNAPSHOT-->", fingerprint)
+    # Keep existing browser deferrals tied to the original inventory fingerprint.
+    audit = json.dumps(mismatches).replace("<", r"\u003c")
+    html = html.replace("<!--AUDIT-->", audit).replace("<!--SNAPSHOT-->", fingerprint)
+    html = html.replace("<!--DATA-->", encoded)
     output = report.with_name("review.html")
     with tempfile.TemporaryDirectory(dir=report.parent) as directory:
         temp = Path(directory) / output.name

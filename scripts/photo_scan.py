@@ -684,6 +684,52 @@ def check_state(state):
         raise ValueError("Expected a private state directory accessible only by its owner")
 
 
+def infer_mobile(items):
+    # Reports store file paths under two sibling roots, even when disconnected.
+    examples = {i["root"]: Path(i["path"]) for i in items}
+    if len(examples) != 2:
+        return None
+    parent = Path(os.path.commonpath(list(examples.values())))
+    return parent / examples[0].relative_to(parent).parts[0]
+
+
+def audit_folders(items, mobile=None):
+    mobile = mobile or infer_mobile(items)
+    if mobile is None:
+        raise ValueError("Supply the original --mobile path for this report")
+    months = recorded_months(items, mobile)
+    folders = {folder: month for month, paths in months.items() for folder in paths}
+    counts = Counter()
+    actions = Counter()
+    destinations = Counter()
+    mismatches = {}
+    conflicts = 0
+    for index, item in enumerate(items):
+        if item["root"] != 0 or item["ext"] not in PHOTOS | VIDEOS:
+            continue
+        folder = Path(item["path"]).parent
+        current = next((folders[p] for p in (folder, *folder.parents) if p in folders), None)
+        month = item.get("month")
+        if current is None:
+            counts["unrecognized_folder"] += 1
+        elif not month:
+            counts["uncertain_date"] += 1
+        elif current == month:
+            counts["matches"] += 1
+        else:
+            counts["mismatches"] += 1
+            actions[item["action"]] += 1
+            conflicts += "destination conflict" in item.get("reasons", [])
+            options = months.get(month, set())
+            status = "ambiguous" if len(options) > 1 else "unique" if options else "missing"
+            destinations[status] += 1
+            mismatches[index] = dict(current=current, destination=status)
+    summary = dict(mobile_media=sum(counts.values()), placement=counts,
+                   mismatches_by_action=actions, mismatches_with_conflicts=conflicts,
+                   matching_month_folders=destinations)
+    return summary, mismatches
+
+
 def reclassify(report, mobile=None):
     data = read_report(report)
     result = Classification()
@@ -701,14 +747,9 @@ def reclassify(report, mobile=None):
         result.occupied.add(key(path))
     if len(result.items) != data["summary"]["files"]:
         raise ValueError("Inventory count mismatch")
+    mobile = mobile or infer_mobile(result.items)
     if mobile is None:
-        # The original scanner required sibling roots. Infer them lexically, even
-        # for old reports without explicit root paths and with the NAS offline.
-        examples = {i["root"]: i["path"] for i in result.items}
-        if len(examples) != 2:
-            raise ValueError("Supply the original --mobile path for this report")
-        parent = Path(os.path.commonpath(list(examples.values())))
-        mobile = parent / examples[0].relative_to(parent).parts[0]
+        raise ValueError("Supply the original --mobile path for this report")
     result.months = recorded_months(result.items, mobile)
     result.propose()
     output = Path(tempfile.mkdtemp(prefix="offline-", dir=report.parent))
@@ -929,6 +970,8 @@ def main():
                       help="Build and open a private HTML review of the latest local snapshot")
     mode.add_argument("--investigate", action="store_true",
                       help="Summarize date, destination and AAE exceptions from the latest local snapshot")
+    mode.add_argument("--audit-folders", action="store_true",
+                      help="Compare existing mobile folders with saved capture months offline")
     args = parser.parse_args()
     if (args.other or args.check_layout) and not args.mobile:
         parser.error("--mobile is required for scans and layout checks")
@@ -942,14 +985,20 @@ def main():
             report = max(reports, key=lambda p: p.stat().st_mtime, default=None)
             if report is None:
                 raise ValueError("No local private report found")
-            if args.dashboard or args.investigate:
+            if args.dashboard or args.investigate or args.audit_folders:
                 from photo_dashboard import latest_snapshot, render_dashboard
                 snapshot = latest_snapshot(report)
                 data = read_report(snapshot)
                 if args.investigate:
                     print(json.dumps(investigate(data), indent=2))
                     return 0
-                output = render_dashboard(snapshot, data)
+                mobile = args.mobile or infer_mobile(data["files"])
+                if args.audit_folders:
+                    summary, _ = audit_folders(data["files"], mobile)
+                    print(json.dumps(summary, indent=2))
+                    return 0
+                mismatches = audit_folders(data["files"], mobile)[1] if mobile else None
+                output = render_dashboard(snapshot, data, mismatches)
                 print(f"Private dashboard: {output}")
                 subprocess.run(["/usr/bin/open", str(output)], check=True)
                 return 0

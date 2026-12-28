@@ -16,6 +16,30 @@ def item(name, action="review", **extra):
 
 
 class InvestigationTests(unittest.TestCase):
+    def test_existing_folder_audit(self):
+        files = [
+            item("mobile/iPhone/2021/03/photo (1).jpg", root=0, month="2021/03"),
+            item("mobile/iPhone/2021/03/photo (2).jpg", root=0, month="2024/05",
+                 reasons=["destination conflict"]),
+            item("mobile/iPhone/2024/05/clip.mov", "rename", root=0, month="2024/08"),
+            item("mobile/iPhone/2024/05/unknown.jpg", root=0, month=None),
+            item("mobile/2022/06/edits/file.jpg", root=0, month="2022/06"),
+            item("mobile/unfiled.jpg", root=0, month="2022/06"),
+            item("mobile/iPhone/2021/03/photo.aae", root=0, month=None),
+            item("other/photo.jpg", root=1, month="2021/03"),
+        ]
+        before = json.dumps(files)
+        summary, mismatches = scanner.audit_folders(files)
+        self.assertEqual(json.dumps(files), before)
+        self.assertEqual(summary["mobile_media"], 6)
+        self.assertEqual(summary["placement"], dict(matches=2, mismatches=2,
+                                                    uncertain_date=1, unrecognized_folder=1))
+        self.assertEqual(summary["mismatches_with_conflicts"], 1)
+        self.assertEqual(summary["mismatches_by_action"], {"review": 1, "rename": 1})
+        self.assertEqual(mismatches, {1: dict(current="2021/03", destination="unique"),
+                                      2: dict(current="2024/05", destination="missing")})
+        self.assertNotIn("2021", json.dumps(summary))
+
     def test_conflict_targets(self):
         def blocked(name, target, **kwargs):
             return item(name, destination="/secret/" + target,

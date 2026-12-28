@@ -60,6 +60,17 @@ Offline estimates cannot see empty folders, skipped entries or changes since the
 
 For verified, byte-identical numbered copies in one directory competing for the same free clean name, the lowest numeric suffix wins the tie. For example, the scanner proposes renaming `photo (1).jpg` to `photo.jpg` and quarantining `photo (2).jpg`. The summary counts these groups under `resolved_numbered_groups`. Companions, unrelated competing proposals and occupied targets still block this tie-breaker.
 
+### Audit existing month folders
+
+```sh
+python3 scripts/photo_scan.py --audit-folders
+python3 scripts/photo_scan.py --dashboard
+```
+
+The audit compares the existing folder for every inventoried photo and video in the mobile root with its saved capture month. It counts uncertain dates and unrecognized layouts separately. The **Folder mismatches** tab shows current and recorded months, even for items marked Keep. Check **Recorded dates** before acting on a discrepancy. The action labels reflect the original proposals.
+
+The audit reads the latest saved snapshot offline. It cannot detect empty folders or subsequent changes on the share. If the inventory has files in only one root, add the original absolute `--mobile` path to each command.
+
 ### Investigate exceptions offline
 
 ```sh

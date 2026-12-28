@@ -1,6 +1,7 @@
 "use strict";
 const byId = id => document.getElementById(id);
 const snapshot = JSON.parse(byId("data").textContent);
+const audit = JSON.parse(byId("audit").textContent);
 byId("data").remove();
 const files = snapshot.files;
 const labels = {
@@ -135,6 +136,7 @@ function suffixOf(name) {
 let totalSize = 0;
 for (const [index, file] of files.entries()) {
   file.index = index;
+  file.mismatch = audit?.[index];
   pathIndex.set(file.path, file);
   totalSize += file.size;
   file.name = filename(file.path);
@@ -167,6 +169,7 @@ const views = {
   duplicates: ["Duplicates", f => Boolean(f.group)],
   live: ["Live Photos", f => f.live]
 };
+if (audit) views.folders = ["Folder mismatches", f => Boolean(f.mismatch)];
 for (const [id, [label, test]] of Object.entries(views)) {
   const button = add(byId("views"), "button", label);
   button.dataset.view = id;
@@ -330,6 +333,7 @@ function renderPage() {
     add(current, "button", file.name).title = file.path;
     const extra = file.group ? "Group " + file.group + " · " + roots[file.root] : file.path.slice(0,file.path.lastIndexOf("/"));
     add(current, "small", extra);
+    if (file.mismatch) add(current, "small", "Folder " + file.mismatch.current + " · Capture " + file.month, "warning");
     add(add(row, "td"), "span", deferred.has(file.index) ? "Deferred" : labels[file.action], "badge " + file.action);
     const proposal = add(row, "td");
     if (file.action === "review") {
@@ -371,6 +375,16 @@ function inspect(file) {
     else add(details, "button", text, "link").onclick = () => inspect(other);
   }
   section("Current path", file.path);
+  if (file.mismatch) {
+    const status = {
+      unique: "One matching month folder is visible in the inventory.",
+      missing: "No matching month folder is visible in the inventory.",
+      ambiguous: "Several folders match the capture month."
+    };
+    section("Check folder before renaming",
+      "Filed under " + file.mismatch.current + " · Recorded capture " + file.month + "\n" +
+      status[file.mismatch.destination] + " Verify the recorded dates below before using the original proposal.");
+  }
   if (file.action === "review") {
     const held = deferred.has(file.index);
     const button = add(details, "button", held ? "Return to pending" : "Defer this file", "decision");

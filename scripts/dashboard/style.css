@@ -37,7 +37,8 @@ small,footer { color:var(--muted); font-size:12px }
 .reunite { --accent:#8761cd; --tint:#f2ecff }
 .quarantine { --accent:#ce5f6a; --tint:#fcebed }
 .toolbar { margin:22px 0 15px; border-bottom:1px solid var(--line); flex-wrap:wrap }
-nav { gap:25px }
+nav { gap:25px; flex-wrap:wrap }
+.warning { color:#935600; font-weight:600 }
 nav button { padding:14px 1px; font-weight:550; border-bottom:3px solid transparent; color:var(--muted) }
 nav button[aria-pressed=true] { color:var(--blue); border-color:var(--blue) }
 nav small { margin-left:6px; font-weight:400 }
