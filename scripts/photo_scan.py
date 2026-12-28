@@ -509,7 +509,10 @@ class Classification:
                                                       if i.get("verified")}))
         if self.associations is not None:
             summary["aae_associations"] = self.associations
-        write_json(output / "private.json", dict(summary=summary, errors=self.errors, files=self.items))
+        report = dict(summary=summary, errors=self.errors, files=self.items)
+        if not offline and hasattr(self, "share"):
+            report["mount"] = dict(share=self.share, roots=self.roots)
+        write_json(output / "private.json", report)
         write_json(output / "summary.json", summary)
         return summary
 

@@ -1,0 +1,406 @@
+"""Owner-operated macOS pilot. Only independent, same-folder photo renames."""
+import argparse
+from collections import Counter
+from contextlib import closing, contextmanager, ExitStack
+import ctypes
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import stat
+import subprocess
+import sys
+import time
+
+import photo_scan as scan
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def checksum(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def exclusive(fd, source, target):
+    # Darwin RENAME_EXCL, anchored to the same open directory in both directions.
+    rename = ctypes.CDLL(None, use_errno=True).renameatx_np
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(fd, os.fsencode(source), fd, os.fsencode(target), 0x00000004):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+@contextmanager
+def directory(root, parts, device):
+    with ExitStack() as stack:
+        parent = None
+        for name in (root, *parts):
+            parent = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            stack.callback(os.close, parent)
+            require(os.fstat(parent).st_dev == device, "Directory changed volumes")
+        yield parent
+
+
+def file_info(fd, name, device):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_dev == device and info.st_nlink == 1,
+                "Expected one regular, unlinked file")
+        digest = hashlib.sha256()
+        size = 0
+        for chunk in iter(lambda: stream.read(scan.BLOCK), b""):
+            size += len(chunk)
+            digest.update(chunk)
+        sig = scan.signature(info)
+        require(size == info.st_size and sig == scan.signature(os.fstat(stream.fileno()))
+                and sig == scan.signature(os.stat(name, dir_fd=fd, follow_symlinks=False)),
+                "File changed while hashing")
+        return list(sig), digest.hexdigest()
+
+
+def probe(folder, device):
+    # The caller creates a new disposable directory outside the indexed tree.
+    with directory(folder, (), device) as fd:
+        for name in ("source", "occupied"):
+            with os.fdopen(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                                   0o600, dir_fd=fd), "wb") as out:
+                out.write(secrets.token_bytes(64))
+        first, second = (file_info(fd, name, device) for name in ("source", "occupied"))
+        try:
+            exclusive(fd, "source", "occupied")
+        except FileExistsError:
+            pass
+        else:
+            raise ValueError("Server allowed replacement of disposable target")
+        require(first == file_info(fd, "source", device) and second == file_info(fd, "occupied", device),
+                "Disposable collision test changed a file")
+        for start, end in (("source", "renamed"), ("renamed", "source")):
+            exclusive(fd, start, end)
+            sig, digest = file_info(fd, end, device)
+            require(sig[:3] == first[0][:3] and digest == first[1] and start not in os.listdir(fd),
+                    "Disposable rename changed file identity or contents")
+
+
+def check_names(source, target):
+    require(not source.is_absolute() and ".." not in source.parts
+            and scan.folder_month(source.parent.parts)
+            and re.fullmatch(r"IMG_[0-9]{4} \([1-9][0-9]*\)\.(?:heic|jpe?g)", source.name, re.I)
+            and target == source.with_name(scan.COPY.sub("", source.stem) + source.suffix),
+            "Not a supported same-folder pilot rename")
+
+
+def camera(stem):
+    match = re.fullmatch(r"img_[eo]?(\d{4})(?: \(\d+\))?o?", stem.casefold())
+    return match[1] if match else None
+
+
+def candidates(data, roots):
+    files = data["files"]
+    require(data["summary"]["files"] == len(files) and not data["summary"].get("offline")
+            and not data["summary"]["errors"], "Expected complete original scan")
+    excluded = set()
+    local = Counter()
+    targets = Counter()
+    for item in files:
+        path = Path(item["path"])
+        require(item["root"] in (0, 1) and path.is_relative_to(roots[item["root"]])
+                and ".." not in path.parts, "Unexpected inventory root")
+        number = camera(scan.companion_stem(item))
+        if item["ext"] in scan.SIDECARS | scan.VIDEOS:
+            excluded.add(number)
+        local[scan.key(path.parent), number] += 1
+        if item.get("destination"):
+            targets[scan.key(item["destination"])] += 1
+    for item in files:
+        if (item["root"] or item["action"] != "rename" or item["reasons"]
+                or any(item.get(k) for k in ("verified", "partner", "related", "association",
+                                            "retained", "still_image_time", "preserved_suffix"))):
+            continue
+        path = Path(item["path"])
+        number = camera(path.stem)
+        if not number or number in excluded or local[scan.key(path.parent), number] != 1:
+            continue
+        source = path.relative_to(roots[0])
+        target = Path(item["destination"]).relative_to(roots[0])
+        try:
+            check_names(source, target)
+        except ValueError:
+            continue
+        if (targets[scan.key(item["destination"])] != 1 or not scan.capture_time(item, original_only=True)
+                or scan.capture_month(item["tags"]) != scan.folder_month(source.parent.parts)):
+            continue
+        yield dict(source=str(source), target=str(target), sig=item["sig"], sha256=item.get("sha256"))
+
+
+def position(fd, move, device, initial=False):
+    source, target = Path(move["source"]), Path(move["target"])
+    check_names(source, target)
+    require(os.fstat(fd).st_ino == move["folder"], "Folder identity changed")
+    names = [name for name in os.listdir(fd)
+             if camera(scan.key(Path(name).stem)) == camera(source.stem)]
+    require(len(names) == 1 and names[0] in (source.name, target.name),
+            "Missing file, unexpected companion or occupied destination")
+    moved = names[0] == target.name
+    absent = source.name if moved else target.name
+    try:
+        os.stat(absent, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        pass
+    else:
+        raise ValueError("Both paths exist")
+    sig, digest = file_info(fd, names[0], device)
+    require(sig[:3] == move["sig"][:3] and (not initial or sig == move["sig"]),
+            "File identity, size or timestamps changed")
+    if initial and not move.get("sha256"):
+        move["sha256"] = digest
+    require(digest == move["sha256"], "File bytes changed")
+    return moved, sig
+
+
+def identity(roots):
+    device, share = scan.check_share(roots)
+    return dict(share=[device, share], roots=list(map(str, roots)))
+
+
+def latest(state):
+    reports = [p for p in state.glob("*/private.json")
+               if not p.parent.is_symlink() and not p.is_symlink() and p.is_file()]
+    require(reports, "Run a fresh archive scan first")
+    return max(reports, key=lambda p: p.stat().st_mtime_ns)
+
+
+@contextmanager
+def locked(state):
+    scan.check_state(state)
+    with os.fdopen(os.open(state / "scan.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        path = state / "pilot.sqlite"
+        require(not path.is_symlink(), "Refusing linked journal")
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA fullfsync=ON")
+            db.execute("CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, stamp REAL, kind TEXT, payload TEXT)")
+            db.commit()
+            yield db
+
+
+def record(db, kind, **data):
+    with db:
+        db.execute("INSERT INTO events(stamp,kind,payload) VALUES(?,?,?)",
+                   (time.time(), kind, json.dumps(data, sort_keys=True)))
+
+
+def last(db, kind):
+    row = db.execute("SELECT id,payload FROM events WHERE kind=? ORDER BY id DESC LIMIT 1", (kind,)).fetchone()
+    return (row[0], json.loads(row[1])) if row else (0, None)
+
+
+def prepare(db, state, roots, limit):
+    mount = identity(roots)
+    require(last(db, "probe")[1] == mount, "Complete the disposable probe on this mount first")
+    previous, _ = last(db, "plan")
+    if previous:
+        old, count, pending, _ = replay(db)
+        require(not count and pending is None, "Existing pilot active. Check status and rollback first")
+    report = latest(state)
+    if previous and last(db, "intent")[0] > previous:
+        require(report.parent.name != old["inventory"], "Rescan after a prior pilot")
+    data = scan.read_report(report)
+    require(data.get("mount") == mount, "Run a fresh scan with these exact roots and the updated scanner")
+    require(1 <= limit <= 10, "Choose between one and ten renames")
+    moves = []
+    for move in candidates(data, roots):
+        print(f"Checking candidate {len(moves)+1}/{limit}", flush=True)
+        with directory(roots[0], Path(move["source"]).parent.parts, mount["share"][0]) as fd:
+            move["folder"] = os.fstat(fd).st_ino
+            moved, _ = position(fd, move, mount["share"][0], initial=True)
+            require(not moved, "Source already moved")
+        moves.append(move)
+        if len(moves) == limit:
+            break
+    require(moves and identity(roots) == mount, "No eligible files or mount changed")
+    plan = dict(mount=mount, inventory=report.parent.name, moves=moves, nonce=secrets.token_hex(12))
+    record(db, "plan", plan=plan, digest=checksum(plan))
+    print("Prepared only. No archive changes.")
+    display(plan, range(len(moves)), False)
+
+
+def replay(db):
+    start, row = last(db, "plan")
+    require(row and checksum(row["plan"]) == row["digest"], "Missing or damaged pilot plan")
+    plan = row["plan"]
+    require(1 <= len(plan["moves"]) <= 10, "Invalid plan size")
+    sigs = [move["sig"] for move in plan["moves"]]
+    count, pending = 0, None
+    for kind, raw in db.execute("SELECT kind,payload FROM events WHERE id>? ORDER BY id", (start,)):
+        event = json.loads(raw)
+        if kind == "intent":
+            i = event["index"]
+            require(pending is None and 0 <= i < len(sigs) and i == count - int(event["reverse"]),
+                    "Invalid move order")
+            pending = event
+        elif kind in ("verified", "reconciled"):
+            require(pending and event["index"] == pending["index"], "Incomplete journal history")
+            i = pending["index"]
+            sigs[i] = event["sig"]
+            count = i + int(event["moved"])
+            pending = None
+    return plan, count, pending, sigs
+
+
+def verify_mount(plan):
+    roots = tuple(map(Path, plan["mount"]["roots"]))
+    require(identity(roots) == plan["mount"], "Share changed. Stop and investigate the mount")
+    return roots
+
+
+@contextmanager
+def opened(plan, move):
+    source = Path(move["source"])
+    check_names(source, Path(move["target"]))
+    root = verify_mount(plan)[0]
+    with directory(root, source.parent.parts, plan["mount"]["share"][0]) as fd:
+        yield fd
+
+
+def reconcile(db):
+    plan, count, pending, sigs = replay(db)
+    device = plan["mount"]["share"][0]
+    resolution = None
+    for i, move in enumerate(plan["moves"]):
+        print(f"Verifying {i+1}/{len(sigs)}", flush=True)
+        with opened(plan, move) as fd:
+            moved, sig = position(fd, move, device)
+        interrupted = pending and i == pending["index"]
+        if not interrupted or moved == (i < count):
+            require(moved == (i < count) and sig == sigs[i], "Unexpected change outside journal")
+        if interrupted:
+            resolution = dict(index=i, moved=moved, sig=sig)
+    verify_mount(plan)
+    if resolution:
+        record(db, "reconciled", **resolution)
+        print("Interrupted intent reconciled. No archive writes during reconciliation.")
+        plan, count, _, sigs = replay(db)
+    return plan, count, sigs
+
+
+def display(plan, order, reverse):
+    print("Mobile root", repr(plan["mount"]["roots"][0]))
+    for i in order:
+        move = plan["moves"][i]
+        a, b = move["source"], move["target"]
+        if reverse:
+            a, b = b, a
+        print(f"  {a!r} -> {b!r}")
+
+
+def approve(prompt):
+    require(sys.stdin.isatty(), "Use an interactive terminal")
+    return input(prompt)
+
+
+def execute(db, state, reverse, ask=approve):
+    plan, count, sigs = reconcile(db)
+    order = list(range(count-1, -1, -1) if reverse else range(count, len(sigs)))
+    if not order:
+        print("No pending operations in this direction.")
+        return False
+    if not reverse:
+        event_id, intent = last(db, "intent")
+        require(event_id <= last(db, "plan")[0] or not intent["reverse"],
+                "Finish rollback, rescan and prepare a new pilot")
+        require(latest(state).parent.name == plan["inventory"], "Newer inventory. Review it first")
+        require(last(db, "probe")[1] == plan["mount"], "Missing matching share probe")
+    direction = "ROLLBACK" if reverse else "APPLY"
+    print(direction, len(order), "photo renames. Review every path.")
+    display(plan, order, reverse)
+    safety = "WRITERS PAUSED" if reverse else "BACKUP AND RESTORE VERIFIED WRITERS PAUSED"
+    token = direction + " " + checksum([plan, order, sigs, direction])[:12] + " " + safety
+    if ask(f"Type {token} to confirm, or press Enter to cancel: ") != token:
+        print("Cancelled.")
+        return False
+    require(reconcile(db) == (plan, count, sigs), "Batch changed during approval")
+    record(db, "approval", token=token, order=order)
+    device = plan["mount"]["share"][0]
+    for n, i in enumerate(order, 1):
+        move = plan["moves"][i]
+        with opened(plan, move) as fd:
+            require(position(fd, move, device) == (reverse, sigs[i]), "Unexpected pre-move state")
+            a, b = Path(move["source"]).name, Path(move["target"]).name
+            if reverse:
+                a, b = b, a
+            record(db, "intent", index=i, reverse=reverse)
+            require(scan.signature(os.stat(a, dir_fd=fd, follow_symlinks=False)) == tuple(sigs[i]),
+                    "Source changed before rename")
+            exclusive(fd, a, b)
+            moved, sig = position(fd, move, device)
+            require(moved != reverse, "Rename did not reach expected path")
+        verify_mount(plan)
+        record(db, "verified", index=i, moved=moved, sig=sig)
+        print(f"Verified {n}/{len(order)}", flush=True)
+    return True
+
+
+def run_probe(db, roots, ask=approve):
+    mount = identity(roots)
+    base = roots[0].parent.parent
+    require(base.parent == Path("/Volumes"), "Expected both roots directly inside the photo tree on the share")
+    folder = base / ("SynologyPilotTest-" + secrets.token_hex(8))
+    print("Create a new folder and leave two disposable test files in", repr(str(folder)))
+    if ask("Type PROBE to confirm, or press Enter to cancel: ") != "PROBE":
+        print("Cancelled.")
+        return
+    require(identity(roots) == mount, "Mount changed")
+    record(db, "probe", passed=False)
+    folder.mkdir(mode=0o700)
+    probe(folder, mount["share"][0])
+    require(identity(roots) == mount, "Mount changed")
+    record(db, "probe", **mount)
+    print("Disposable probe passed. Test files left in place.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    for mode in ("probe", "prepare"):
+        p = sub.add_parser(mode)
+        p.add_argument("--mobile", required=True, type=Path)
+        p.add_argument("--other", required=True, type=Path)
+        if mode == "prepare":
+            p.add_argument("--limit", default=10, type=int, choices=range(1, 11))
+    for mode in ("status", "apply", "rollback"):
+        sub.add_parser(mode)
+    args = parser.parse_args()
+    require(sys.platform == "darwin", "Requires macOS exclusive renames")
+    os.umask(0o077)
+    state = Path.home() / "Library/Application Support/SynologyPhotoScan"
+    with locked(state) as db:
+        if args.command in ("probe", "prepare"):
+            roots = (args.mobile, args.other)
+            if args.command == "probe":
+                run_probe(db, roots)
+            else:
+                prepare(db, state, roots, args.limit)
+        elif args.command == "status":
+            plan, count, _ = reconcile(db)
+            print(f"Verified {count}/{len(plan['moves'])} at proposed names.")
+            display(plan, range(len(plan["moves"])), False)
+        else:
+            execute(db, state, args.command == "rollback")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, sqlite3.Error, KeyError, TypeError,
+            AttributeError, EOFError, KeyboardInterrupt, subprocess.SubprocessError) as exc:
+        sys.exit(f"Stopped: {exc}. Keep pilot.sqlite. If interrupted, check status before retrying.")

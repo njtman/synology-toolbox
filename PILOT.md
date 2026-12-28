@@ -1,0 +1,60 @@
+# Synology Photos rename pilot
+
+Use this macOS pilot on one Mac with the share mounted. It can rename up to ten standalone photos in their current month folders. It cannot move media between folders, reunite pairs, associate edits, quarantine files or delete anything. The scanner and dashboard remain read-only on the archive.
+
+## 1. Verify recovery
+
+Confirm that the backup covers both photo roots. Check backup integrity and restore sample files to a separate location outside Photos. Include a photo, a large movie, both Live Photo components and an AAE file if available. Compare each restored file with its original, for example with `cmp "/path/to/original" "/path/to/restored"`. Exit status zero means identical bytes. Confirm that the recovery snapshot is still available. Pause phone uploads, sync tools and other writers before scanning and keep them paused through rollback. A local lock cannot stop another Mac, the NAS or another app.
+
+## 2. Test the mounted share
+
+Use the exact spelling of both original paths. These examples expect a share mounted under /Volumes with a photo tree directly below the mount.
+
+```sh
+mobile="/Volumes/Example/Photos/MobileBackup"
+other="/Volumes/Example/Photos/Other"
+python3 scripts/photo_pilot.py probe --mobile "$mobile" --other "$other"
+```
+
+Check the displayed test directory before typing PROBE. This creates a unique directory at the share root, outside the photo tree. It leaves two tiny random files there. It tests a collision against a disposable occupied target, an exclusive rename and its reversal. It checks identity and contents. Unsupported operations, changed identifiers, or an unexpected replacement stop the pilot. Never substitute an ordinary rename. A successful probe tests this mount under these conditions. It cannot guarantee server behavior under concurrent access or a network fault.
+
+## 3. Scan and prepare
+
+```sh
+python3 scripts/photo_scan.py --mobile "$mobile" --other "$other"
+python3 scripts/photo_pilot.py prepare --mobile "$mobile" --other "$other" --limit 10
+```
+
+The scan refreshes the full inventory with its normal cache and duplicate checks. Earlier scans lack the private mount binding. Preparation uses the newest complete original scan on this mount and refuses incomplete results. It does not use offline estimates or dashboard deferrals for authorization. Use a smaller limit for fewer files. Preparation writes only local state. Review each proposed path. If any is unsuitable, stop.
+
+Eligible files have a single numbered IMG_#### suffix, a HEIC or JPEG extension and a recorded capture date agreeing with the folder. The pilot excludes held files, verified duplicates, linked files, competing camera numbers in the month, and camera numbers shared with inventoried movies or recognized sidecars across either root. It verifies file signatures and SHA-256, checks directory identity, and requires the clean name to be free. The selection is intentionally conservative.
+
+## 4. Separately approve a live pilot
+
+Run only after verifying the backup, restore, paused writers and every proposed rename. Keep this terminal private. Paths and approval tokens should stay local.
+
+```sh
+python3 scripts/photo_pilot.py apply
+```
+
+Review the displayed batch and type the exact confirmation only if each statement is true. Press Enter to cancel. The tool cannot verify your external backup or stop other writers for you. It rechecks the batch after approval and each source immediately before the exclusive same-directory rename. It verifies each resulting path, file identity and digest. Never change folders or mounts while it runs.
+
+## 5. Inspect and roll back
+
+```sh
+python3 scripts/photo_pilot.py status
+```
+
+Status checks both paths and bytes, and can reconcile an interrupted intent locally. It makes no archive changes. Check the renamed files and album membership in Synology Photos. Test rollback while writers are still paused.
+
+```sh
+python3 scripts/photo_pilot.py rollback
+```
+
+Review the reverse order and give separate approval. Run status again. Expect zero files at proposed names. Verify the originals and test controlled upload resumption before expanding scope. After rollback, prepare a new pilot only from a refreshed inventory.
+
+## If interrupted
+
+Keep the private journal at `~/Library/Application Support/SynologyPhotoScan/pilot.sqlite` and any SQLite companion files. Do not edit, relocate or delete them. Keep writers paused. Restore connectivity to the original mount and run status first. The tool stops on changed mount identity, changed files, an occupied reverse destination, two copies or neither path present. Stop for manual reconciliation if any check fails. Do not create a new plan to bypass a failed check.
+
+If status succeeds, review the verified count. Apply can resume remaining moves after fresh approval, or rollback can reverse the verified prefix. Once rollback starts, finish it before preparing another pilot. The journal can recover from a process exit on this Mac. It cannot recover a lost local disk or automatically trust a remounted share with a different device identity.

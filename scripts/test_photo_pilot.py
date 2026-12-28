@@ -1,0 +1,223 @@
+"""Disposable local files only. No access to the owner's scan state or network."""
+import contextlib
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import photo_pilot as pilot
+
+
+def confirm(prompt):
+    return prompt.split("Type ")[1].split(" to confirm")[0]
+
+
+@unittest.skipUnless(sys.platform == "darwin", "macOS exclusive renames")
+class PilotTests(unittest.TestCase):
+    def setUp(self):
+        stack = self.stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        base = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.state = base / "state"
+        self.state.mkdir(mode=0o700)
+        self.roots = base / "Photos/MobileBackup", base / "Photos/Other"
+        self.month = self.roots[0] / "iPhone/2022/08"
+        self.month.mkdir(parents=True)
+        self.roots[1].mkdir()
+        self.device = base.stat().st_dev
+        stack.enter_context(patch.object(pilot.scan, "check_state"))
+        self.mount = stack.enter_context(patch.object(pilot.scan, "check_share",
+                                                     return_value=(self.device, "demo")))
+        self.data = dict(mount=pilot.identity(self.roots), files=[],
+                         summary=dict(files=12, complete=True, errors=0, offline=False))
+        for n in range(12):
+            path = self.month / f"IMG_{n:04} (1).HEIC"
+            path.write_bytes(f"example {n}".encode())
+            self.data["files"].append(dict(path=str(path), root=0, ext="heic", action="rename",
+                destination=str(path.with_name(f"IMG_{n:04}.HEIC")), reasons=[],
+                sig=pilot.scan.signature(path.stat()), tags={"ExifIFD:DateTimeOriginal": "2022:08:12 12:00:00"}))
+        self.report = self.state / "original/private.json"
+        self.report.parent.mkdir()
+        self.report.write_text(json.dumps(self.data))
+        self.source = Path(self.data["files"][0]["path"])
+        self.target = Path(self.data["files"][0]["destination"])
+
+    def start(self, db, limit=2):
+        pilot.record(db, "probe", **self.data["mount"])
+        pilot.prepare(db, self.state, self.roots, limit)
+
+    def test_probe_and_real_exclusive_collision(self):
+        folder = self.state / "scratch"
+        folder.mkdir()
+        pilot.probe(folder, self.device)
+        self.assertEqual(set(p.name for p in folder.iterdir()), {"source", "occupied"})
+        self.assertNotEqual((folder / "source").read_bytes(), (folder / "occupied").read_bytes())
+
+    def test_approval_lock_and_rollback_after_reopen(self):
+        with pilot.locked(self.state) as db:
+            with self.assertRaises(BlockingIOError), pilot.locked(self.state):
+                pass
+            self.start(db)
+            self.assertFalse(pilot.execute(db, self.state, False, lambda p: "yes"))
+            self.assertTrue(self.source.exists())
+            self.assertTrue(pilot.execute(db, self.state, False, confirm))
+            self.assertFalse(self.source.exists())
+            self.assertEqual(self.target.read_bytes(), b"example 0")
+        with pilot.locked(self.state) as db:
+            self.assertFalse(pilot.execute(db, self.state, True, lambda p: confirm(p).replace("ROLLBACK", "APPLY")))
+            self.assertEqual(pilot.reconcile(db)[1], 2)
+            self.assertTrue(pilot.execute(db, self.state, True, confirm))
+            self.assertEqual(pilot.reconcile(db)[1], 0)
+            indices = [json.loads(r[0])["index"] for r in db.execute(
+                "SELECT payload FROM events WHERE kind='verified' ORDER BY id")]
+            self.assertEqual(indices, [0, 1, 1, 0])
+        self.assertEqual(self.source.read_bytes(), b"example 0")
+
+    def test_missing_receipt_and_stale_scan(self):
+        with pilot.locked(self.state) as db:
+            with self.assertRaises(ValueError):
+                pilot.prepare(db, self.state, self.roots, 2)
+            self.data.pop("mount")
+            self.report.write_text(json.dumps(self.data))
+            pilot.record(db, "probe", **pilot.identity(self.roots))
+            with self.assertRaises(ValueError):
+                pilot.prepare(db, self.state, self.roots, 2)
+
+    def test_source_changes_during_approval(self):
+        def change(prompt):
+            Path(self.data["files"][1]["path"]).write_bytes(b"altered")
+            return confirm(prompt)
+        with pilot.locked(self.state) as db:
+            self.start(db)
+            with self.assertRaises(ValueError):
+                pilot.execute(db, self.state, False, change)
+            self.assertTrue(self.source.exists())
+
+    def test_collision_in_race_never_overwrites(self):
+        original = pilot.exclusive
+        def race(fd, a, b):
+            self.target.write_bytes(b"other")
+            original(fd, a, b)
+        with pilot.locked(self.state) as db:
+            self.start(db)
+            with patch.object(pilot, "exclusive", race), self.assertRaises(FileExistsError):
+                pilot.execute(db, self.state, False, confirm)
+            self.assertEqual(self.target.read_bytes(), b"other")
+            self.assertTrue(self.source.exists())
+            with self.assertRaises(ValueError):
+                pilot.reconcile(db)
+
+    def test_disconnect_after_rename_reconcile_and_rollback(self):
+        original = pilot.exclusive
+        def stop(*args):
+            original(*args)
+            raise OSError("connection lost")
+        with pilot.locked(self.state) as db:
+            self.start(db)
+            with patch.object(pilot, "exclusive", stop), self.assertRaises(OSError):
+                pilot.execute(db, self.state, False, confirm)
+        with pilot.locked(self.state) as db:
+            self.assertEqual(pilot.reconcile(db)[1], 1)
+            with self.assertRaises(ValueError):
+                self.start(db)
+            self.assertTrue(pilot.execute(db, self.state, True, confirm))
+            self.assertEqual(self.source.read_bytes(), b"example 0")
+
+    def test_disconnect_before_rename_and_resume(self):
+        with pilot.locked(self.state) as db:
+            self.start(db)
+            with patch.object(pilot, "exclusive", side_effect=OSError), self.assertRaises(OSError):
+                pilot.execute(db, self.state, False, confirm)
+        with pilot.locked(self.state) as db:
+            self.assertEqual(pilot.reconcile(db)[1], 0)
+            self.assertTrue(pilot.execute(db, self.state, False, confirm))
+            self.source.write_bytes(b"occupied")
+            with self.assertRaises(ValueError):
+                pilot.execute(db, self.state, True, confirm)
+            self.assertTrue(Path(self.data["files"][1]["destination"]).exists())
+
+    def test_crash_in_another_process_after_first_rename(self):
+        with pilot.locked(self.state) as db:
+            self.start(db)
+        child = """
+import os, sys
+from pathlib import Path
+from unittest.mock import patch
+from test_photo_pilot import pilot, confirm
+state = Path(sys.argv[1])
+original = pilot.exclusive
+def crash(*args):
+    original(*args)
+    os._exit(77)
+with patch.object(pilot.scan, 'check_state'), patch.object(pilot.scan, 'check_share',
+        return_value=(state.stat().st_dev, 'demo')), pilot.locked(state) as db:
+    with patch.object(pilot, 'exclusive', crash):
+        pilot.execute(db, state, False, confirm)
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", child, str(self.state)],
+                                cwd=Path(__file__).parent, capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 77, result.stderr)
+        with pilot.locked(self.state) as db:
+            self.assertIsNotNone(pilot.replay(db)[2])
+            self.assertEqual(pilot.reconcile(db)[1], 1)
+            self.assertTrue(pilot.execute(db, self.state, True, confirm))
+            with self.assertRaises(ValueError):
+                pilot.execute(db, self.state, False, confirm)
+            self.assertEqual(self.source.read_bytes(), b"example 0")
+
+    def test_replaced_parent_and_corrupt_manifest(self):
+        with pilot.locked(self.state) as db:
+            self.start(db)
+            saved = self.month.with_name("saved")
+            self.month.rename(saved)
+            self.month.symlink_to(saved, target_is_directory=True)
+            with self.assertRaises(OSError):
+                pilot.execute(db, self.state, False, confirm)
+            db.execute("UPDATE events SET payload='{}' WHERE kind='plan'")
+            with self.assertRaises((KeyError, ValueError)):
+                pilot.replay(db)
+
+    def test_scan_binds_only_private_report(self):
+        tags = {"ExifIFD:DateTimeOriginal": "2022:08:12 12:00:00"}
+        with patch.object(pilot.scan, "metadata", lambda batch: {str(i["path"]): tags for i in batch}), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(pilot.scan.run(self.roots, self.state), 0)
+        source = pilot.latest(self.state)
+        data = pilot.scan.read_report(source)
+        self.assertEqual(data["mount"], self.data["mount"])
+        self.assertNotIn("mount", data["summary"])
+        with pilot.locked(self.state) as db:
+            self.start(db)
+            self.assertEqual(pilot.replay(db)[0]["inventory"], source.parent.name)
+
+    def test_bad_paths_mount_change_and_limits(self):
+        with pilot.locked(self.state) as db:
+            with self.assertRaises(ValueError):
+                self.start(db, 11)
+            self.start(db, 10)
+            self.assertEqual(len(pilot.replay(db)[0]["moves"]), 10)
+            self.mount.return_value = (self.device, "other")
+            with self.assertRaises(ValueError):
+                pilot.execute(db, self.state, False, confirm)
+        for path in ("/2022/08/IMG_0001 (1).jpg", "../IMG_0001 (1).jpg", "2022/08/IMG_0001 (1).mov"):
+            with self.assertRaises(ValueError):
+                pilot.check_names(Path(path), Path(path.replace(" (1)", "")))
+
+    def test_pilot_exclusions(self):
+        rows = self.data["files"]
+        rows[0]["verified"] = True
+        rows[1]["partner"] = "example"
+        rows[2]["tags"] = {}
+        rows[3]["action"] = "quarantine"
+        rows[4]["destination"] = str(self.month / "wrong.jpg")
+        rows[5]["reasons"] = ["hold"]
+        rows[6]["tags"] = {"ExifIFD:DateTimeOriginal": "2023:08:12 12:00:00"}
+        for index, name in enumerate(["IMG_0007 (1)O.aae", "IMG_O0008.aae", "IMG_0009.mov"], 7):
+            rows.append(dict(path=str(self.roots[1] / name), root=1, ext=name.split(".")[-1]))
+        self.data["summary"]["files"] = len(rows)
+        self.assertEqual(len(list(pilot.candidates(self.data, self.roots))), 2)

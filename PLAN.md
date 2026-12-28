@@ -1,6 +1,6 @@
 # Synology Photos archive cleanup
 
-**Phase 2 in progress.** The [read-only scanner](scripts/photo_scan.py) passed synthetic tests and the first [local scan](README.md#scan-a-photo-archive-on-macos) completed. The owner reviews the offline dashboard and decides which report details to share. Every change to the archive requires separate approval.
+**Phase 3 in progress.** The [read-only scanner](scripts/photo_scan.py) and the [rename pilot](PILOT.md) passed local synthetic tests. The mounted-share test and live pilot are pending. The owner reviews the offline dashboard and decides which report details to share. Every change to the archive requires separate approval.
 
 ## 1. Build and test the scanner
 
@@ -34,8 +34,9 @@ The [local rehearsal](scripts/photo_rehearsal.py) models the approval and recove
 
 - [ ] Establish a recovery copy or snapshot and test restoring sample files. Quarantine on the same NAS cannot protect against NAS loss.
 - [ ] Choose a quarantine directory on the same share outside the indexed photo tree. Preserve original relative paths by batch and source root. Pause iPhone uploads and other writers.
-- [ ] Develop and test a separate apply command on synthetic data. Require explicit confirmation of the exact reviewed batch. Reject incomplete scans, stale inputs and unexpected destinations. Recheck duplicate bytes against the retained copy. Require moves that cannot overwrite an existing file. Provide no deletion command.
-- [ ] Journal intent locally before each move and verify the result before marking it complete. Stop on a disconnect or partial group move. Reconcile both paths before retrying. Test rollback in reverse order with the same conflict checks and separate approval.
+- [x] Develop and test a separate rename-only pilot on synthetic data. Require explicit confirmation of the exact reviewed batch. Reject incomplete scans, stale inputs and unexpected destinations. Require exclusive renames. Provide no deletion command.
+- [x] Journal pilot intent locally before each move and verify the result before marking it complete. Stop on a disconnect. Reconcile both paths before retrying. Test rollback in reverse order with the same conflict checks and separate approval.
+- [ ] After pilot verification, support coordinated groups, larger batches and separate action types. Recheck duplicate bytes against the retained copy before quarantine and stop on partial group moves.
 
 ## 4. Validate before scaling up
 

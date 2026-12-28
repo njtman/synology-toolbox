@@ -5,6 +5,7 @@ A collection of community utilities and agent skills for Synology NAS and DSM.
 ## Available tools
 
 - [Photo archive scanner](scripts/photo_scan.py) inventories two sibling folders on a mounted Mac network share and reports possible cleanup actions. It opens archive files for reading only.
+- [Rename pilot](PILOT.md) tests exclusive moves on disposable files and prepares up to ten independent photo renames. Its separate apply and rollback commands can change real filenames after approval.
 - [Synology Photos Preview Generator](skills/codex/synology-generate-previews/SKILL.md) is a Codex skill that browses an existing photo library in Chrome so Synology Image Assistant can generate missing previews. It checks folder coverage and reports preview failures while leaving originals intact.
 
 ## Scan a photo archive on macOS
