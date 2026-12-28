@@ -1,4 +1,6 @@
 import contextlib
+import datetime as dt
+import gzip
 import io
 import json
 import os
@@ -6,6 +8,7 @@ from pathlib import Path
 import plistlib
 import tempfile
 import unittest
+import zlib
 from unittest.mock import patch
 
 import photo_aae as aae
@@ -69,6 +72,48 @@ class AAETests(unittest.TestCase):
         self.assertEqual(summary["status"]["unexpected_structure"], 1)
         self.assertNotIn("secret-id", json.dumps(details))
         self.assertNotIn("2021", json.dumps(summary))
+
+    def test_bounded_streams(self):
+        data = b'{"originalFilename":"private.jpg"}'
+        for name, payload in [("zip", gzip.compress(data)),
+                              ("stream", zlib.compress(plistlib.dumps({"assetUUID": "secret-id"}))),
+                              ("short", gzip.compress(data)[:-1]),
+                              ("tail", zlib.compress(data) + b"x"),
+                              ("huge", zlib.compress(b"x" * 8192)),
+                              ("unknown", b"bvx2example")]:
+            self.add_sidecar(name + ".aae", plistlib.dumps({"adjustmentData": payload}))
+        with patch.object(aae, "MAX_BYTES", 4096):
+            summary, _ = self.diagnose()
+        self.assertEqual(summary["encoding"], {"gzip": 1, "zlib": 1, "gzip_invalid": 1,
+                         "zlib_invalid": 1, "zlib_over_limit": 1, "lzfse_signature": 1})
+        self.assertEqual(summary["payload"], {"json": 1, "plist": 1, "undecoded": 3, "opaque": 1})
+        self.assertEqual(summary["evidence"]["no_readable_reference"], 4)
+        self.assertEqual(summary["distinct_candidate_actions"], {"move": 1})
+
+    def test_camera_times_are_separate_from_explicit_matches(self):
+        for n, date in enumerate(["2022:05:01 09:00:00", "2024:03:01 09:00:00"], 1):
+            self.items.append(dict(path=f"IMG_0001 ({n}).jpg", ext="jpg", action="rename",
+                                   tags={"ExifIFD:DateTimeOriginal": date}))
+        for name, edit in [("IMG_0001 (1)O", dt.datetime(2023, 2, 3)),
+                           ("IMG_O0001 (2)", "2023-02-03T00:00:00Z"),
+                           ("IMG_0001O", "unknown"), ("IMG_O0001", 123)]:
+            self.add_sidecar(name + ".aae", plistlib.dumps({"adjustmentTimestamp": edit}))
+        summary, details = self.diagnose()
+        timing = summary["timing"]
+        self.assertEqual(timing["camera_outcomes"], {"one_by_edit": 2, "unknown_edit": 2})
+        self.assertEqual(timing["unique_copy_times"], {"by_edit": 1, "after_edit": 1})
+        self.assertEqual(timing["one_copy_by_edit"], {"sole_remaining": 1})
+        self.assertEqual(len(details[0]["camera_candidates"]), 2)
+        self.assertEqual(summary["distinct_candidate_actions"], {})
+        self.assertNotIn("IMG_", json.dumps(summary))
+        self.assertNotIn("2023", json.dumps(summary))
+
+    def test_offsets_and_missing_times(self):
+        edit = aae.edit_time(dt.datetime(2023, 1, 1))
+        self.assertEqual(aae.chronology(edit, None), "unknown_capture")
+        self.assertEqual(aae.chronology(edit, dt.datetime(2023, 1, 1, 1)), "timezone_uncertain")
+        self.assertEqual(aae.chronology(edit, aae.edit_time("2023-01-01T01:00:00+02:00")), "by_edit")
+        self.assertEqual(aae.chronology(edit, aae.edit_time("2022-12-31T23:00:00-02:00")), "after_edit")
 
     def test_stale_link_and_size_limit(self):
         path = self.add_sidecar("stale.AAE", b"original")

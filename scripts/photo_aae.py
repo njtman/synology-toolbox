@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter, defaultdict
 from contextlib import ExitStack
+import datetime as dt
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import re
 import stat
 import sys
 import tempfile
+import zlib
 from xml.parsers.expat import ExpatError
 
 import photo_scan as scan
@@ -22,6 +24,33 @@ PARSE_ERRORS = (ValueError, TypeError, OverflowError, RecursionError, IndexError
 NAME_FIELDS = {"originalfilename", "sourcefilename", "assetfilename", "filename"}
 ID_FIELDS = {"contentidentifier", "mediagroupuuid", "assetidentifier", "assetuuid",
              "originalassetidentifier", "originalassetuuid"}
+
+
+def unpack(value):
+    """Decode at most one bounded stream. Never extract archive entries."""
+    if not isinstance(value, bytes) or len(value) < 2:
+        return "unrecognized_or_plain", value
+    if value.startswith(b"\x1f\x8b"):
+        codec, window = "gzip", 31
+    elif (value[0] & 15 == 8 and value[0] <= 0x78
+          and int.from_bytes(value[:2], "big") % 31 == 0):
+        codec, window = "zlib", 15
+    else:
+        for magic, label in [(b"PK\x03\x04", "zip"), (b"BZh", "bzip2"),
+                             (b"\xfd7zXZ\x00", "xz"), (b"bvx", "lzfse")]:
+            if value.startswith(magic):
+                return label + "_signature", value
+        return "unrecognized_or_plain", value
+    stream = zlib.decompressobj(window)
+    try:
+        decoded = stream.decompress(value, MAX_BYTES + 1)
+    except zlib.error:
+        return codec + "_invalid", None
+    if len(decoded) > MAX_BYTES:
+        return codec + "_over_limit", None
+    if not stream.eof or stream.unused_data:
+        return codec + "_invalid", None
+    return codec, decoded
 
 
 def decode_payload(value):
@@ -96,14 +125,90 @@ def media_index(items):
     return by_name, by_id
 
 
+def edit_time(value):
+    if isinstance(value, dt.datetime):
+        # plistlib returns naive UTC dates on older Python versions.
+        return value if value.tzinfo else value.replace(tzinfo=dt.timezone.utc)
+    if isinstance(value, str) and len(value.strip()) >= 19:
+        try:
+            return dt.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            pass
+    return None
+
+
+def chronology(edit, capture):
+    if edit is None:
+        return "unknown_edit"
+    if capture is None:
+        return "unknown_capture"
+
+    def utc_bounds(stamp):
+        local = stamp.replace(tzinfo=None) - dt.datetime(1970, 1, 1)
+        offset = stamp.utcoffset()
+        if offset is not None:
+            return local - offset, local - offset
+        margin = dt.timedelta(hours=14)
+        return local - margin, local + margin
+
+    earliest, latest = utc_bounds(capture)
+    start, end = utc_bounds(edit)
+    if earliest > end:
+        return "after_edit"
+    if latest <= start:
+        return "by_edit"
+    return "timezone_uncertain"
+
+
+def compare_camera(item, edit, media, stats):
+    hint = scan.aae_camera_hint(item["path"])
+    if not hint:
+        return []
+    _, base, stem = hint
+    rows = []
+    for candidate in media.get(base, ()):
+        relation = chronology(edit, scan.capture_time(candidate))
+        same = stem != base and scan.companion_stem(candidate) == stem
+        rows.append(dict(path=candidate["path"], action=candidate["action"],
+                         relation=relation, same_copy=same))
+        stats["candidate_times"][relation] += 1
+    possible = [row for row in rows if row["relation"] != "after_edit"]
+    if not rows:
+        outcome = "no_candidates"
+    elif edit is None:
+        outcome = "unknown_edit"
+    elif not possible:
+        outcome = "all_after_edit"
+    elif len(possible) > 1:
+        outcome = "multiple_remaining"
+    elif possible[0]["relation"] != "by_edit":
+        outcome = "one_remaining_uncertain"
+    else:
+        outcome = "one_by_edit"
+    stats["camera_outcomes"][outcome] += 1
+    if stem != base:
+        exact = [row for row in rows if row["same_copy"]]
+        if len(exact) == 1:
+            stats["unique_copy_times"][exact[0]["relation"]] += 1
+        remaining = [row for row in possible if row["same_copy"]]
+        if len(remaining) == 1 and remaining[0]["relation"] == "by_edit":
+            key = "sole_remaining" if len(possible) == 1 else "other_numbers_possible"
+            stats["one_copy_by_edit"][key] += 1
+    return rows
+
+
 def inspect_bytes(raw, index):
     try:
         fields = plistlib.loads(raw)
     except PARSE_ERRORS:
-        return {"status": "invalid_plist"}, set()
+        return {"status": "invalid_plist"}, set(), None
     if not isinstance(fields, dict):
-        return {"status": "unexpected_structure"}, set()
-    payload_type, payload = decode_payload(fields.get("adjustmentData"))
+        return {"status": "unexpected_structure"}, set(), None
+    encoding, data = unpack(fields.get("adjustmentData"))
+    payload_type, payload = decode_payload(data)
+    if data is None and encoding != "unrecognized_or_plain":
+        payload_type = "undecoded"
+    edit = edit_time(fields.get("adjustmentTimestamp"))
     names, identifiers = references([fields, payload])
     by_name, by_id = index
     # Treat even apparently unique matches as leads, especially for reused filenames.
@@ -123,9 +228,11 @@ def inspect_bytes(raw, index):
     else:
         evidence = "one_filename_candidate"
     return dict(status="parsed", container="binary" if raw.startswith(b"bplist") else "xml",
+                encoding=encoding, edit_time_status=("usable" if edit else
+                    "unsupported" if "adjustmentTimestamp" in fields else "absent"),
                 payload=payload_type, evidence=evidence, has_filename=bool(names),
                 has_identifier=bool(identifiers), has_edit_time="adjustmentTimestamp" in fields,
-                has_format="adjustmentFormatIdentifier" in fields), hits
+                has_format="adjustmentFormatIdentifier" in fields), hits, edit
 
 
 def read_sidecar(root, item, device):
@@ -168,7 +275,14 @@ def diagnose(items, roots, device, verify, *, progress=False):
         path = Path(item["path"])
         if not path.is_relative_to(roots[item["root"]]) or ".." in path.parts or path.suffix.lower() != ".aae":
             raise ValueError("The saved sidecar inventory does not match these roots")
-    counts = {field: Counter() for field in ("status", "container", "payload", "evidence")}
+    counts = {field: Counter() for field in ("status", "container", "encoding", "payload",
+                                             "evidence", "edit_time_status")}
+    timing = {field: Counter() for field in ("camera_outcomes", "candidate_times",
+                                             "unique_copy_times", "one_copy_by_edit")}
+    media = defaultdict(list)
+    for item in items:
+        if item["ext"] in scan.PHOTOS | scan.VIDEOS:
+            media[scan.COPY.sub("", scan.companion_stem(item))].append(item)
     fields = Counter()
     affected = set()
     details = []
@@ -178,6 +292,7 @@ def diagnose(items, roots, device, verify, *, progress=False):
             print(f"Checking AAE {n}/{len(sidecars)}", file=sys.stderr, flush=True)
         root = roots[item["root"]]
         hits = set()
+        camera = []
         try:
             raw = scan.retry(lambda: read_sidecar(root, item, device), verify)
         except (OSError, ValueError):
@@ -187,7 +302,9 @@ def diagnose(items, roots, device, verify, *, progress=False):
             if raw is None:
                 result = {"status": "over_size_limit"}
             else:
-                result, hits = inspect_bytes(raw, index)
+                result, hits, edit = inspect_bytes(raw, index)
+                if result["status"] == "parsed":
+                    camera = compare_camera(item, edit, media, timing)
         for field, counter in counts.items():
             if field in result:
                 counter[result[field]] += 1
@@ -196,9 +313,9 @@ def diagnose(items, roots, device, verify, *, progress=False):
                 fields[field] += 1
         affected.update(i for i in hits if items[i]["action"] in CHANGES)
         candidates = [dict(path=items[i]["path"], action=items[i]["action"]) for i in sorted(hits)]
-        details.append(dict(path=item["path"], candidates=candidates, **result))
+        details.append(dict(path=item["path"], candidates=candidates, camera_candidates=camera, **result))
     verify()
-    summary = dict(sidecars=len(sidecars), **counts, fields_present=fields,
+    summary = dict(sidecars=len(sidecars), **counts, fields_present=fields, timing=timing,
                    filename_patterns=Counter(filename_pattern(i) for i in sidecars),
                    distinct_candidate_actions=Counter(items[i]["action"] for i in affected))
     return summary, details
@@ -239,17 +356,21 @@ def demo():
         for root in roots:
             root.mkdir()
         items = [dict(path=str(roots[0] / "example.heic"), ext="heic", action="rename",
-                      tags={"Apple:ContentIdentifier": "example-id"})]
+                      tags={"Apple:ContentIdentifier": "example-id"}),
+                 dict(path=str(roots[0] / "IMG_0001 (2).jpg"), ext="jpg", action="rename",
+                      tags={"ExifIFD:DateTimeOriginal": "2020:01:01 12:00:00"}),
+                 dict(path=str(roots[0] / "IMG_0001.jpg"), ext="jpg", action="keep",
+                      tags={"ExifIFD:DateTimeOriginal": "2024:01:01 12:00:00"})]
         samples = [
-            plistlib.dumps({"adjustmentData": plistlib.dumps(
-                {"contentIdentifier": "example-id"}, fmt=plistlib.FMT_BINARY)}),
+            plistlib.dumps({"adjustmentData": zlib.compress(plistlib.dumps(
+                               {"contentIdentifier": "example-id"}, fmt=plistlib.FMT_BINARY))}),
             plistlib.dumps({"originalFilename": "example.heic"}, fmt=plistlib.FMT_BINARY),
-            plistlib.dumps({"adjustmentData": b"opaque", "adjustmentTimestamp": "example"}),
+            plistlib.dumps({"adjustmentData": b"opaque", "adjustmentTimestamp": dt.datetime(2021, 1, 1)}),
             plistlib.dumps({"adjustmentData": b'{"sourceFilename":"missing.jpg"}'}),
             b"invalid fixture",
         ]
         for n, raw in enumerate(samples):
-            path = roots[1] / f"fixture-{n}.AAE"
+            path = roots[1] / ("IMG_0001 (2)O.AAE" if n == 2 else f"fixture-{n}.AAE")
             path.write_bytes(raw)
             items.append(dict(root=1, path=str(path), ext="aae", sig=scan.signature(path.stat())))
         summary, _ = diagnose(items, roots, base.stat().st_dev, lambda: None)

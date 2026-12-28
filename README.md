@@ -105,7 +105,16 @@ python3 scripts/photo_aae.py \
   --other "/Volumes/Example/Photos/Other"
 ```
 
-The diagnostic compares explicit filename and identifier hints in XML or binary property lists and supported embedded plist or JSON data against previously inventoried media. It never opens referenced media. An edit timestamp describes editing activity. The diagnostic excludes it from capture matching. Opaque data, missing metadata and unmatched references leave the association unresolved. A unique candidate is a lead for review. All existing proposals and sidecars stay intact.
+The diagnostic compares explicit filename and identifier hints in XML or binary property lists and embedded plist or JSON against the saved inventory. It never opens referenced media. It decodes one gzip or zlib stream up to 8 MiB and flags several other compression signatures without extracting them. A parsed sidecar may still contain an opaque payload.
+
+The separate `timing` section covers parsed camera sidecars with the four supported O patterns. It compares edit times with saved capture metadata across both roots. Each unknown time zone gets a 14-hour margin in either direction. Missing dates and overlapping time ranges keep candidates in consideration. The comparison assumes reliable clocks.
+
+- `camera_outcomes` counts sidecars. `one_by_edit` means one file predates or coincides with the edit and every other candidate appears later.
+- `candidate_times` counts sidecar–media comparisons, so a media file may appear more than once. Live Photo components count separately.
+- `unique_copy_times` checks sidecars with exactly one same-numbered copy before time comparisons. An `after_edit` result suggests that the copy number may be misleading.
+- `one_copy_by_edit` counts sidecars with exactly one remaining same-numbered file known to exist by edit time according to its capture metadata. Other copy numbers may remain plausible.
+
+Timing and filenames provide leads only. They never add to explicit reference counts, establish ownership, supply a capture date or change proposals. The private report retains all camera candidates, including those dated after the edit.
 
 Each run writes aggregate `aae-summary.json` and sensitive `aae-private.json` under a fresh `aae-*` directory alongside the selected report. Share only the aggregate JSON from stdout. The private details map each sidecar to candidate paths and existing actions. Action counts deduplicate media referenced by several sidecars. Check the status and payload counts for gaps. Exit 1 indicates one or more unreadable, changed, oversized (over 8 MiB) or invalid sidecars. A changed mount stops the run.
 
