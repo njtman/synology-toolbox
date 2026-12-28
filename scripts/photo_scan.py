@@ -334,6 +334,40 @@ def resolve_numbered_copies(group, targets, occupied):
     return True
 
 
+def preserve_conflicting_names(items, targets, occupied):
+    """Keep numbered names when the clean target has distinct contents."""
+    existing = defaultdict(list)
+    for item in items:
+        name = key(item["path"])
+        if name in targets:
+            existing[name].append(item)
+
+    revised = defaultdict(list)
+    for name, group in targets.items():
+        members = existing.get(name, []) + group
+        for item in group:
+            path = item["path"]
+            if (len(members) > 1 and not item["reasons"]
+                    and item["action"] in {"rename", "move"}
+                    and item["clean"] != path.name
+                    and all(content_status([item, other]) == "different"
+                            for other in members if other is not item)):
+                item["preserved_suffix"] = True
+                if item["action"] == "rename":
+                    item["action"] = "keep"
+                    item.pop("destination")
+                    continue
+                item["destination"] = item["destination"].with_name(path.name)
+            revised[key(item["destination"])].append(item)
+
+    # A fallback name can collide with an existing file or a different proposal.
+    for name, group in revised.items():
+        if name in occupied or len(group) > 1:
+            for item in group:
+                item.pop("preserved_suffix", None)
+                item["reasons"].append("destination conflict")
+
+
 class Classification:
     def __init__(self):
         self.items = []
@@ -424,10 +458,7 @@ class Classification:
                 self.resolved_numbered_groups += 1
             else:
                 hold(group, "review duplicate group")
-        for name, group in targets.items():
-            if name in self.occupied or len(group) > 1:
-                for item in group:
-                    item["reasons"].append("destination conflict")
+        preserve_conflicting_names(self.items, targets, self.occupied)
         for photo, movie in pairs:
             if movie["reasons"] and not photo["reasons"]:
                 photo["reasons"].append("partner requires review")
@@ -469,6 +500,7 @@ class Classification:
                 reasons[root].update(set(item["reasons"]) if not self.errors else ["incomplete scan"])
         summary = dict(complete=not self.errors, errors=len(self.errors), files=len(self.items),
                        resolved_numbered_groups=self.resolved_numbered_groups,
+                       preserved_suffixes=Counter(i["action"] for i in self.items if i.get("preserved_suffix")),
                        offline=offline, review_reasons=reasons, pairs=self.pairs,
                        layout=layout_summary(self.items, self.months),
                        counts=counts, bytes_by_action=sizes, skipped=self.skipped,
@@ -741,8 +773,10 @@ def reclassify(report, mobile=None):
         if not path.is_absolute() or ".." in path.parts or item["root"] not in (0, 1):
             raise ValueError("Invalid inventory path or root")
         item.update(path=path, reasons=[])
-        if record.get("verified"):
-            item.update(verified=True, sha256=record["sha256"])
+        if record.get("sha256"):
+            item["sha256"] = record["sha256"]
+            if record.get("verified"):
+                item["verified"] = True
         result.items.append(item)
         result.occupied.add(key(path))
     if len(result.items) != data["summary"]["files"]:
@@ -789,7 +823,8 @@ def content_status(members):
     if len(members) < 2:
         return "unknown"
     hashes = {i["sha256"] for i in members if i.get("sha256")}
-    if len({i["size"] for i in members}) > 1 or len(hashes) > 1:
+    sizes = {i["size"] for i in members if "size" in i}
+    if len(sizes) > 1 or len(hashes) > 1:
         return "different"
     if all(i.get("verified") and i.get("sha256") for i in members):
         return "verified_identical"

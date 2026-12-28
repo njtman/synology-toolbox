@@ -60,6 +60,8 @@ Offline estimates cannot see empty folders, skipped entries or changes since the
 
 For verified, byte-identical numbered copies in one directory competing for the same free clean name, the lowest numeric suffix wins the tie. For example, the scanner proposes renaming `photo (1).jpg` to `photo.jpg` and quarantining `photo (2).jpg`. The summary counts these groups under `resolved_numbered_groups`. Companions, unrelated competing proposals and occupied targets still block this tie-breaker.
 
+When different sizes or SHA-256 values distinguish a numbered file from every other claimant, the scanner preserves its filename. An in-place rename becomes **Keep**. A move retains the numbered filename only if the destination is free. The summary counts these files under `preserved_suffixes`. Uncertain matches and conflicting fallback paths stay in review.
+
 ### Audit existing month folders
 
 ```sh

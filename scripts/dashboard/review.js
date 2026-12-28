@@ -343,6 +343,7 @@ function renderPage() {
       add(proposal, "span", "Keep " + filename(file.retained));
       add(proposal, "small", "Quarantine this copy");
     } else if (file.destination) pathCell(proposal, file.destination);
+    else if (file.preserved_suffix) add(proposal, "small", "Keep numbered filename");
     else add(proposal, "small", keepers.has(file.path) ? "Retained copy" : "Keep in place");
     add(row, "td", file.month || "Unknown");
     add(row, "td", bytes(file.size));
@@ -375,6 +376,9 @@ function inspect(file) {
     else add(details, "button", text, "link").onclick = () => inspect(other);
   }
   section("Current path", file.path);
+  if (file.preserved_suffix) {
+    section("Numbered filename preserved", "Another file with different contents would share the clean name. The existing suffix distinguishes this file.");
+  }
   if (file.mismatch) {
     const status = {
       unique: "One matching month folder is visible in the inventory.",

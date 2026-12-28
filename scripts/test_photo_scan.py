@@ -155,9 +155,46 @@ class ScannerTests(unittest.TestCase):
         report = json.loads(next(self.state.glob("*/private.json")).read_text())
         items = {i["path"]: i for i in report["files"]}
         self.assertEqual([items[str(p)]["action"] for p in files],
-                         ["keep", "review", "rename", "review", "review", "review",
-                          "move", "review", "review", "review", "review", "review"])
+                         ["keep", "keep", "rename", "review", "review", "review",
+                          "move", "review", "review", "review", "keep", "keep"])
         self.assertEqual(items[str(files[6])]["destination"], str(self.month / "standalone.mp4"))
+        self.assertEqual(report["summary"]["preserved_suffixes"], {"keep": 3})
+        for index in (1, 10, 11):
+            self.assertNotIn("destination", items[str(files[index])])
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            source = next(self.state.glob("*/private.json"))
+            scanner.reclassify(source)
+        offline = json.loads(next(source.parent.glob("offline-*/summary.json")).read_text())
+        self.assertEqual(offline["preserved_suffixes"], {"keep": 3})
+        self.assertEqual(offline["verified_duplicate_groups"], 0)
+
+    def test_preserved_relocation_checks_fallback(self):
+        for conflict in ("free", "occupied", "competing", "unknown"):
+            with self.subTest(conflict=conflict):
+                plan = scanner.Classification()
+                plan.months["2023/08"].add(self.month)
+                def add(folder, name, size):
+                    path = folder / name
+                    plan.occupied.add(scanner.key(path))
+                    plan.items.append(dict(path=path, root=int(folder == self.other), ext="jpg",
+                                           size=size, reasons=[],
+                                           tags={"ExifIFD:DateTimeOriginal": "2023:08:14 12:00:00"}))
+                add(self.month, "photo.jpg", 10)
+                add(self.other, "photo (1).jpg", 10 if conflict == "unknown" else 12)
+                if conflict == "occupied":
+                    add(self.month, "PHOTO (1).JPG", 15)
+                if conflict == "competing":
+                    add(self.other, "photo (1) (2).jpg", 15)
+                plan.propose()
+                incoming = plan.items[1]
+                if conflict == "free":
+                    self.assertEqual(incoming["action"], "move")
+                    self.assertEqual(incoming["destination"], self.month / "photo (1).jpg")
+                    self.assertTrue(incoming["preserved_suffix"])
+                else:
+                    self.assertEqual(incoming["action"], "review")
+                    self.assertIn("destination conflict", incoming["reasons"])
+                    self.assertNotIn("preserved_suffix", incoming)
 
     def test_dates(self):
         self.assertIsNone(scanner.capture_month({"ExifIFD:DateTimeOriginal": "2024:02:03 00:00:00",
