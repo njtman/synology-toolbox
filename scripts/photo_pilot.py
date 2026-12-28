@@ -1,6 +1,6 @@
 """Owner-operated macOS pilot. Only independent, same-folder photo renames."""
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import closing, contextmanager, ExitStack
 import ctypes
 import errno
@@ -202,13 +202,16 @@ def candidates(data, roots):
         yield dict(source=str(source), target=str(target), sig=item["sig"], sha256=item.get("sha256"))
 
 
-def position(fd, move, device, initial=False):
+def position(fd, move, device, initial=False, index=None):
     source, target = Path(move["source"]), Path(move["target"])
     check_names(source, target)
     require(os.fstat(fd).st_ino == move["folder"], "Folder identity changed")
     number = camera(source.stem)
-    names = [name for name in os.listdir(fd)
-             if number in name and camera(scan.key(Path(name).stem)) == number]
+    if index is None:
+        names = [name for name in os.listdir(fd)
+                 if number in name and camera(scan.key(Path(name).stem)) == number]
+    else:
+        names = index.get(number, ())
     require(len(names) == 1 and names[0] in (source.name, target.name),
             "Missing file, unexpected companion or occupied destination")
     moved = names[0] == target.name
@@ -376,8 +379,10 @@ def prepare(db, state, roots, limit, single_writer=False, advance=False):
                 "Duplicate source or destination in selected plan")
     started = time.monotonic()
     progress("Checking", 0, len(selected), started)
-    for move in selected:
-        with directory(roots[0], Path(move["source"]).parent.parts, mount["share"][0]) as fd:
+    mode = "single-writer" if single_writer else "exclusive"
+    with batch_access(dict(mount=mount, mode=mode)) as access:
+        for move in selected:
+            fd, index = access(move)
             move["folder"] = os.fstat(fd).st_ino
             if move["source"] in restored:
                 # A rename can update ctime. Only accept the exact signature recorded
@@ -388,13 +393,13 @@ def prepare(db, state, roots, limit, single_writer=False, advance=False):
                         and move["sha256"] in (None, prior["sha256"]),
                         "Prior batch disagrees with inventory. Rescan before preparing")
                 move.update(sig=sig, sha256=prior["sha256"])
-            moved, _ = position(fd, move, mount["share"][0], initial=True)
+            moved, _ = position(fd, move, mount["share"][0], initial=True, index=index)
             require(not moved, "Source already moved")
-        moves.append(move)
-        progress("Checking", len(moves), len(selected), started)
-    require(moves and identity(roots) == mount, "No eligible files or mount changed")
+            moves.append(move)
+            progress("Checking", len(moves), len(selected), started)
+    require(moves, "No eligible files")
     plan = dict(mount=mount, inventory=report.parent.name, moves=moves, nonce=secrets.token_hex(12),
-                mode="single-writer" if single_writer else "exclusive")
+                mode=mode)
     if parent:
         plan["parent"] = parent
     if limit is None:
@@ -449,13 +454,53 @@ def verify_mount(plan):
     return roots
 
 
+BATCH_SIZE = 100
+
+
 @contextmanager
-def opened(plan, move):
-    source = Path(move["source"])
-    check_names(source, Path(move["target"]))
+def batch_access(plan):
+    """Pin each month folder once per single-writer batch, releasing it even on Ctrl+C."""
+    device = plan["mount"]["share"][0]
+    single = plan.get("mode") == "single-writer"
     root = verify_mount(plan)[0]
-    with directory(root, source.parent.parts, plan["mount"]["share"][0]) as fd:
-        yield fd
+    folders = {}
+    used = 0
+    with ExitStack() as handles:
+        def access(move):
+            nonlocal used
+            if used == (BATCH_SIZE if single else 1):
+                handles.close()
+                folders.clear()
+                verify_mount(plan)
+                used = 0
+            used += 1
+            source = Path(move["source"])
+            check_names(source, Path(move["target"]))
+            parent = source.parent
+            if parent not in folders:
+                # Retain only the final directory descriptor, not its ancestors.
+                with directory(root, parent.parts, device) as opened:
+                    fd = os.dup(opened)
+                    handles.callback(os.close, fd)
+                index = None
+                if single:
+                    index = defaultdict(list)
+                    for name in os.listdir(fd):
+                        number = camera(scan.key(Path(name).stem))
+                        if number:
+                            index[number].append(name)
+                folders[parent] = fd, index
+            fd, index = folders[parent]
+            # A cached handle may still point to a directory moved out of the tree.
+            info = (root / parent).lstat()
+            require(stat.S_ISDIR(info.st_mode) and info.st_dev == device
+                    and info.st_ino == os.fstat(fd).st_ino, "Folder path changed")
+            return fd, index
+
+        try:
+            yield access
+        finally:
+            verify_mount(plan)
 
 
 def reconcile(db, start=None):
@@ -465,16 +510,16 @@ def reconcile(db, start=None):
     resolution = None
     started = time.monotonic()
     progress("Verifying", 0, len(sigs), started)
-    for i, move in enumerate(plan["moves"]):
-        with opened(plan, move) as fd:
-            moved, sig = position(fd, move, device)
-        interrupted = pending and i == pending["index"]
-        if not interrupted or moved == (i < count):
-            require(moved == (i < count) and sig == sigs[i], "Unexpected change outside journal")
-        if interrupted:
-            resolution = dict(index=i, moved=moved, sig=sig)
-        progress("Verifying", i+1, len(sigs), started)
-    verify_mount(plan)
+    with batch_access(plan) as access:
+        for i, move in enumerate(plan["moves"]):
+            fd, index = access(move)
+            moved, sig = position(fd, move, device, index=index)
+            interrupted = pending and i == pending["index"]
+            if not interrupted or moved == (i < count):
+                require(moved == (i < count) and sig == sigs[i], "Unexpected change outside journal")
+            if interrupted:
+                resolution = dict(index=i, moved=moved, sig=sig)
+            progress("Verifying", i+1, len(sigs), started)
     if resolution:
         record(db, "reconciled", **resolution)
         print("Interrupted intent reconciled. No archive writes during reconciliation.")
@@ -577,13 +622,14 @@ def execute(db, state, reverse, ask=approve, *, per_file=False):
     record(db, "approval", token=token, order=order, per_file=per_file)
     device = plan["mount"]["share"][0]
     started = time.monotonic()
-    for n, i in enumerate(order, 1):
-        if (n - 1) % 100 == 0:
-            print(f"{direction} batch {(n-1)//100+1}/{(len(order)+99)//100}",
-                  end="\r" if sys.stdout.isatty() else "\n", flush=True)
-        move = plan["moves"][i]
-        with opened(plan, move) as fd:
-            require(position(fd, move, device) == (reverse, sigs[i]), "Unexpected pre-move state")
+    with batch_access(plan) as access:
+        for n, i in enumerate(order, 1):
+            if (n - 1) % BATCH_SIZE == 0:
+                print(f"{direction} batch {(n-1)//BATCH_SIZE+1}/{(len(order)+BATCH_SIZE-1)//BATCH_SIZE}",
+                      end="\r" if sys.stdout.isatty() else "\n", flush=True)
+            move = plan["moves"][i]
+            fd, index = access(move)
+            require(position(fd, move, device, index=index) == (reverse, sigs[i]), "Unexpected pre-move state")
             a, b = Path(move["source"]).name, Path(move["target"]).name
             if reverse:
                 a, b = b, a
@@ -594,13 +640,16 @@ def execute(db, state, reverse, ask=approve, *, per_file=False):
                 single_writer_rename(fd, a, b)
             else:
                 exclusive(fd, a, b)
-            moved, sig = position(fd, move, device)
+            if index is not None:
+                # Update only after the rename returns. The old path must be absent
+                # and the new file is opened and hashed below, never trusted from cache.
+                index[camera(Path(a).stem)] = [b]
+            moved, sig = position(fd, move, device, index=index)
             require(moved != reverse, "Rename did not reach expected path")
-        verify_mount(plan)
-        record(db, "verified", index=i, moved=moved, sig=sig)
-        progress("Verified", n, len(order), started)
-        if n % 100 == 0 or n == len(order):
-            record(db, "checkpoint", reverse=reverse, index=i, verified=n)
+            record(db, "verified", index=i, moved=moved, sig=sig)
+            progress("Verified", n, len(order), started)
+            if n % BATCH_SIZE == 0 or n == len(order):
+                record(db, "checkpoint", reverse=reverse, index=i, verified=n)
     return True
 
 

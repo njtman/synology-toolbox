@@ -57,6 +57,64 @@ class PilotTests(unittest.TestCase):
         pilot.execute(db, self.state, False, confirm)
         pilot.prepare(db, self.state, self.roots, None, single_writer=True, advance=True)
 
+    def test_single_writer_reuses_only_within_batch(self):
+        with pilot.locked(self.state) as db:
+            pilot.prepare(db, self.state, self.roots, 2, single_writer=True)
+            pilot.execute(db, self.state, False, confirm)
+            pilot.prepare(db, self.state, self.roots, None, single_writer=True, advance=True)
+            self.mount.reset_mock()
+            with patch.object(pilot, "BATCH_SIZE", 4), \
+                    patch.object(pilot, "directory", wraps=pilot.directory) as folders, \
+                    patch.object(pilot.os, "listdir", wraps=pilot.os.listdir) as listings, \
+                    patch.object(pilot, "file_info", wraps=pilot.file_info) as reads:
+                pilot.execute(db, self.state, False, confirm, per_file=True)
+                self.assertEqual((folders.call_count, listings.call_count), (3, 3))
+                self.assertEqual(reads.call_count, 20)
+                self.assertEqual(self.mount.call_count, 6)  # approvals, three batches, final
+            self.assertEqual(pilot.reconcile(db)[1], 10)
+            self.assertTrue(pilot.execute(db, self.state, True, confirm))
+            self.assertEqual(pilot.reconcile(db)[1], 0)
+
+    def test_cached_listing_never_authorizes_overwrite(self):
+        with pilot.locked(self.state) as db:
+            self.prepare_all(db)
+            last = self.data["files"][-1]
+            original = pilot.single_writer_rename
+            def collide(fd, a, b):
+                original(fd, a, b)
+                Path(last["destination"]).write_bytes(b"late arrival")
+            with patch.object(pilot, "single_writer_rename", collide), self.assertRaises(FileExistsError):
+                pilot.execute(db, self.state, False, confirm, per_file=True)
+            self.assertEqual(pilot.replay(db)[1], 1)
+            self.assertEqual(Path(last["destination"]).read_bytes(), b"late arrival")
+            self.assertTrue(Path(last["path"]).exists())
+
+    def test_batch_stops_on_replaced_directory_and_releases_handle(self):
+        with pilot.locked(self.state) as db:
+            self.prepare_all(db)
+            plan = pilot.replay(db)[0]
+            with self.assertRaisesRegex(ValueError, "Folder path changed"):
+                with pilot.batch_access(plan) as access:
+                    fd, _ = access(plan["moves"][0])
+                    self.month.rename(self.month.with_name("old"))
+                    self.month.mkdir()
+                    access(plan["moves"][1])
+            with self.assertRaises(OSError):
+                pilot.os.fstat(fd)
+
+    def test_mount_change_at_batch_boundary_stops_before_next_file(self):
+        with pilot.locked(self.state) as db:
+            self.prepare_all(db)
+            original = pilot.single_writer_rename
+            def change(fd, a, b):
+                original(fd, a, b)
+                self.mount.return_value = (self.device, "other")
+            with patch.object(pilot, "BATCH_SIZE", 1), \
+                    patch.object(pilot, "single_writer_rename", change), self.assertRaisesRegex(ValueError, "Share changed"):
+                pilot.execute(db, self.state, False, confirm, per_file=True)
+            self.assertEqual(pilot.replay(db)[1], 1)
+            self.assertTrue(Path(self.data["files"][-1]["path"]).exists())
+
     def test_interrupt_after_approval_then_check_per_file(self):
         with pilot.locked(self.state) as db:
             self.prepare_all(db)
