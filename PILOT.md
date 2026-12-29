@@ -127,3 +127,21 @@ Run `python3 scripts/photo_pilot.py summary --sidecars` after saving an AAE diag
 Keep the private journal at `~/Library/Application Support/SynologyPhotoScan/pilot.sqlite` and any SQLite companion files. Do not edit, relocate or delete them. Keep writers paused. Restore connectivity to the original mount and run status first. The tool stops on changed mount identity, changed files, an occupied reverse destination, two copies or neither path present. Stop for manual reconciliation if any check fails. Do not create a new plan to bypass a failed check.
 
 If status succeeds, review the verified count. Apply can resume remaining moves after fresh approval, or rollback can reverse the verified prefix. Once rollback starts, finish it before preparing another pilot. The journal can recover from a process exit on this Mac. It cannot recover a lost local disk or automatically trust a remounted share with a different device identity.
+
+## 8. Rename photos whose AAE timing leads point elsewhere
+
+Use this opt-in batch only if you accept that timing can suggest the wrong owner. Check the latest offline `summary --sidecars` output first. The expected upper bound is `sidecars.outcomes.timing_leads_point_elsewhere`. Keep uploads and other writers paused.
+
+```sh
+caffeinate -i python3 scripts/photo_pilot.py next --aae-elsewhere --all
+```
+
+This prepares a photo-only plan from the existing inventory. Every same-number sidecar must have an unopposed timing lead to another file. Likely owners, explicit references, unresolved numbers, and photos failing the applicable video or standalone checks stay out. The pilot checks the file signatures of supporting sidecars, likely owners and same-number videos during preparation and again after approval. These checks cover inventoried files only. If the archive has changed outside the pilot, stop and investigate.
+
+Review the plan before running the following command for a fresh single-writer batch. Confirm only after verifying backup and restore and pausing other writers.
+
+```sh
+caffeinate -i python3 scripts/photo_pilot.py apply --per-file
+```
+
+The pilot leaves sidecars, likely owners and videos in place. If interrupted, run `python3 scripts/photo_pilot.py status` before retrying and follow the recovery steps above. After completion, `python3 scripts/photo_pilot.py summary --sidecars` reports remaining cases offline.

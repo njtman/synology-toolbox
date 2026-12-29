@@ -204,7 +204,7 @@ def different_month_result(photo, clips):
     return "eligible"
 
 
-def candidates(data, roots, *, different_months=False, outcomes=None):
+def candidates(data, roots, *, different_months=False, outcomes=None, aae_sources=None):
     files = data["files"]
     require(data["summary"]["files"] == len(files) and not data["summary"].get("offline")
             and not data["summary"]["errors"], "Expected complete original scan")
@@ -231,12 +231,15 @@ def candidates(data, roots, *, different_months=False, outcomes=None):
             continue
         path = Path(item["path"])
         number = camera(path.stem)
-        if not number or number in sidecars or local[scan.key(path.parent), number] != 1:
+        if not number or local[scan.key(path.parent), number] != 1:
             continue
         clips = videos.get(number, ())
-        if bool(clips) != different_months:
-            continue
         source = path.relative_to(roots[0])
+        if aae_sources is not None:
+            if number not in sidecars or str(source) not in aae_sources:
+                continue
+        elif number in sidecars or bool(clips) != different_months:
+            continue
         target = Path(item["destination"]).relative_to(roots[0])
         try:
             check_names(source, target)
@@ -245,7 +248,7 @@ def candidates(data, roots, *, different_months=False, outcomes=None):
         if (targets[scan.key(item["destination"])] != 1 or not scan.capture_time(item, original_only=True)
                 or scan.capture_month(item["tags"]) != scan.folder_month(source.parent.parts)):
             continue
-        if different_months:
+        if different_months or aae_sources is not None:
             outcome = different_month_result(item, clips)
             if outcome and outcomes is not None:
                 outcomes[outcome] += 1
@@ -347,7 +350,7 @@ def progress(label, done, total, started):
         print(f"{label} {done}/{total} · elapsed {duration(elapsed)} · remaining {remaining}", flush=True)
 
 
-def completed_sources(db, ancestor, mount, inventory):
+def completed_sources(db, ancestor, mount, inventory, aae_done=None):
     completed = set()
     while ancestor:
         earlier, done, pending, sigs = replay(db, ancestor)
@@ -356,6 +359,8 @@ def completed_sources(db, ancestor, mount, inventory):
         require(all(sig[:3] == move["sig"][:3] for move, sig in zip(earlier["moves"], sigs)),
                 "Completed file identity differs from the journaled plan")
         completed.update(m["source"] for m in earlier["moves"])
+        if aae_done is not None and earlier.get("aae_evidence"):
+            aae_done.update(m["source"] for m in earlier["moves"])
         ancestor = earlier.get("parent")
     return completed
 
@@ -443,14 +448,14 @@ def exclusion_counts(files, roots, eligible, *, sidecar_cases=None):
                 other_folder_camera_number_only=number_only)
 
 
-def sidecar_breakdown(files, cases, details):
+def sidecar_breakdown(files, cases, details, supporting=None):
     """Report likely owners and competing evidence, without proposing any moves."""
     import photo_aae as aae
 
     by_path = {item["path"]: item for item in files}
     leads = aae.validated_leads(by_path, details)
     owners = set(leads.values())
-    references = {ref["path"] for entry in details for ref in entry.get("candidates", [])}
+    references = {scan.key(ref["path"]) for entry in details for ref in entry.get("candidates", [])}
     edits = defaultdict(list)
     for item in files:
         if item["ext"] in scan.SIDECARS:
@@ -462,16 +467,19 @@ def sidecar_breakdown(files, cases, details):
         related = edits[camera(Path(path).stem)]
         if path in owners:
             reason = "likely_original"
-        elif path in references:
+        elif scan.key(path) in references or scan.key(photo["destination"]) in references:
             reason = "explicit_reference"
         elif any(by_path[p]["ext"] != "aae" or not scan.aae_camera_hint(p) for p in related):
             reason = "unsupported_sidecar"
         elif any(p not in leads for p in related):
             reason = "unresolved_sidecar_for_number"
-        elif clips and different_month_result(photo, clips) != "eligible":
-            reason = "video_still_requires_review"
+        elif different_month_result(photo, clips) != "eligible":
+            reason = "video_still_requires_review" if clips else "photo_marker"
         else:
             reason = "timing_leads_point_elsewhere"
+            if supporting is not None and related:
+                supporting[path] = (set(related) | {leads[p] for p in related}
+                                    | {clip["path"] for clip in clips})
         totals[reason] += 1
         groups[group][reason] += 1
     return dict(rename_proposals=len(cases), timing_leads=len(leads),
@@ -489,7 +497,8 @@ def offline_summary(state, *, exclusions=False, different_months=False, sidecars
         with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True)) as db:
             plan, done, pending, _ = replay(db)
             require(pending is None, "Interrupted operation. Run status first")
-            completed = completed_sources(db, plan.get("parent"), plan["mount"], plan["inventory"])
+            aae_done = {m["source"] for m in plan["moves"][:done]} if plan.get("aae_evidence") else set()
+            completed = completed_sources(db, plan.get("parent"), plan["mount"], plan["inventory"], aae_done)
             completed.update(m["source"] for m in plan["moves"][:done])
         report = latest(state)
         require(report.parent.name == plan["inventory"], "Newer scan. Do not mix plan histories")
@@ -502,6 +511,9 @@ def offline_summary(state, *, exclusions=False, different_months=False, sidecars
         if different_months or completed - eligible:
             extra = {m["source"] for m in candidates(data, roots, different_months=True, outcomes=outcomes)}
             eligible.update(extra if different_months else extra & completed)
+        # Replay approved AAE batches independently of later diagnostic reports.
+        if aae_done:
+            eligible.update(m["source"] for m in candidates(data, roots, aae_sources=aae_done))
         require(completed <= eligible, "Journal disagrees with saved candidates")
         total = sum(item["action"] == "rename" for item in data["files"])
         result = dict(offline=True, original_rename_proposals=total, previously_applied=len(completed),
@@ -529,20 +541,28 @@ def verify_video_evidence(files, selected, roots, device):
     numbers = {camera(Path(move["source"]).stem) for move in selected}
     clips = [item for item in files if item["ext"] in scan.VIDEOS
              and camera(scan.companion_stem(item)) in numbers]
+    verify_support(clips, roots, device, "video")
+
+
+def verify_support(items, roots, device, kind="AAE support"):
     started = time.monotonic()
-    progress("Checking video metadata", 0, len(clips), started)
-    for n, clip in enumerate(clips, 1):
-        root = roots[clip["root"]]
-        path = Path(clip["path"]).relative_to(root)
+    label = f"Checking {kind} metadata"
+    progress(label, 0, len(items), started)
+    for n, item in enumerate(items, 1):
+        root = roots[item["root"]]
+        path = Path(item["path"]).relative_to(root)
+        require(".." not in path.parts, "Unexpected supporting path")
         with directory(root, path.parent.parts, device) as fd:
             info = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
             require(stat.S_ISREG(info.st_mode) and info.st_dev == device
-                    and scan.signature(info) == tuple(clip["sig"]),
-                    "A same-number video changed since the scan. No new plan saved")
-        progress("Checking video metadata", n, len(clips), started)
+                    and scan.signature(info) == tuple(item["sig"]),
+                    f"Supporting file for a same-number {kind} changed since the scan. Stopping before renames")
+        progress(label, n, len(items), started)
 
 
-def prepare(db, state, roots, limit, single_writer=False, advance=False, different_months=False):
+def prepare(db, state, roots, limit, single_writer=False, advance=False, different_months=False,
+            aae_elsewhere=False):
+    require(not aae_elsewhere or (advance and not different_months), "Choose one follow-up mode")
     require(not different_months or advance, "Different-month renames require a follow-up plan")
     mount = identity(roots)
     if not single_writer:
@@ -578,13 +598,26 @@ def prepare(db, state, roots, limit, single_writer=False, advance=False, differe
     require((advance and limit is None) or (limit is not None and 1 <= limit <= maximum),
             f"Choose between one and {maximum} renames")
     print("Selecting independent renames from the local inventory.", flush=True)
-    eligible = [m for m in candidates(data, roots, different_months=different_months)
+    aae_sources = None
+    if aae_elsewhere:
+        import photo_aae as aae
+        cases, supporting = [], {}
+        exclusion_counts(data["files"], roots, completed, sidecar_cases=cases)
+        sidecar_breakdown(data["files"], cases, aae.saved_details(report), supporting)
+        aae_sources = {str(Path(path).relative_to(roots[0])) for path in supporting}
+    eligible = [m for m in candidates(data, roots, different_months=different_months, aae_sources=aae_sources)
                 if m["source"] not in completed]
     print(f"{len(completed)} previously applied · {len(eligible)} eligible before live checks")
     selected = eligible[:limit]
     require(selected, "No further independent renames in this inventory")
     if different_months:
         verify_video_evidence(data["files"], selected, roots, mount["share"][0])
+    if aae_elsewhere:
+        paths = set().union(*(supporting[str(roots[0] / m["source"])] for m in selected))
+        evidence = [{k: item[k] for k in ("root", "path", "sig")}
+                    for item in data["files"] if item["path"] in paths]
+        require(paths and len(evidence) == len(paths), "Incomplete supporting inventory")
+        verify_support(evidence, roots, mount["share"][0])
     restored = {}
     if previous and not reuse_completed and report.parent.name == old["inventory"]:
         require(old["mount"] == mount, "Previous pilot used a different mount")
@@ -624,6 +657,8 @@ def prepare(db, state, roots, limit, single_writer=False, advance=False, differe
         plan["parent"] = parent
     if different_months:
         plan["different_months"] = True
+    if aae_elsewhere:
+        plan["aae_evidence"] = evidence
     if limit is None:
         plan["all_eligible"] = True
     record(db, "plan", plan=plan, digest=checksum(plan))
@@ -764,6 +799,8 @@ def previous_plan(db):
 
 
 def display(plan, order, reverse, state):
+    if plan.get("aae_evidence"):
+        print("Photo renames only. AAE timing suggests other owners. Sidecars and likely owners stay in place.")
     if plan.get("different_months"):
         print("Photo renames only. Same-number videos have separate capture months in the saved scan.")
     if plan.get("mode") == "single-writer":
@@ -843,6 +880,8 @@ def execute(db, state, reverse, ask=approve, *, per_file=False):
         print("Cancelled.")
         return False
     require(validate() == (plan, count, sigs), "Batch changed during approval")
+    if not reverse and plan.get("aae_evidence"):
+        verify_support(plan["aae_evidence"], verify_mount(plan), plan["mount"]["share"][0])
     record(db, "approval", token=token, order=order, per_file=per_file)
     device = plan["mount"]["share"][0]
     started = time.monotonic()
@@ -921,7 +960,11 @@ def main():
     summary.add_argument("--sidecars", action="store_true",
                          help="Cross-check blocked camera numbers with saved AAE timing leads offline")
     for command in (follow, summary):
-        command.add_argument("--different-months", action="store_true",
+        group = command.add_mutually_exclusive_group()
+        if command is follow:
+            group.add_argument("--aae-elsewhere", action="store_true",
+                               help="Only photos whose same-number AAE timing leads all point elsewhere")
+        group.add_argument("--different-months", action="store_true",
                              help="Check photos excluded only by same-number videos in different months")
     apply = sub.add_parser("apply")
     apply.add_argument("--per-file", action="store_true",
@@ -950,7 +993,7 @@ def main():
             plan = replay(db)[0]
             prepare(db, state, verify_mount(plan), None if args.all else args.limit,
                     single_writer=plan.get("mode") == "single-writer", advance=True,
-                    different_months=args.different_months)
+                    different_months=args.different_months, aae_elsewhere=args.aae_elsewhere)
         elif args.command == "previous":
             previous_plan(db)
         elif args.command == "status":

@@ -665,7 +665,7 @@ with patch.object(pilot.scan, 'check_state'), patch.object(pilot.scan, 'check_sh
             with self.assertRaises(ValueError):
                 pilot.check_names(Path(path), Path(path.replace(" (1)", "")))
 
-    def test_offline_sidecar_breakdown(self):
+    def sidecar_fixture(self):
         from test_photo_associations import evidence
         rows = self.data["files"]
         details = []
@@ -675,6 +675,11 @@ with patch.object(pilot.scan, 'check_state'), patch.object(pilot.scan, 'check_sh
                         root=1, ext="aae", action="review", tags={})
             owner = dict(photo, path=photo["path"].replace("2022/08", "2015/04"),
                          action="keep", destination=None)
+            for item in (edit, owner):
+                path = Path(item["path"])
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"support")
+                item["sig"] = pilot.scan.signature(path.stat())
             rows.extend([edit, owner])
             media = [photo, owner]
             if n in (3, 4):
@@ -692,6 +697,55 @@ with patch.object(pilot.scan, 'check_state'), patch.object(pilot.scan, 'check_sh
         folder.mkdir()
         report = folder / "aae-private.json"
         report.write_text(json.dumps(details))
+        return report, details
+
+    def test_aae_elsewhere_apply_and_rollback(self):
+        report, details = self.sidecar_fixture()
+        with pilot.locked(self.state) as db:
+            pilot.prepare(db, self.state, self.roots, 1, single_writer=True)
+            pilot.execute(db, self.state, False, confirm)
+            pilot.prepare(db, self.state, self.roots, None, True, True, aae_elsewhere=True)
+            plan = pilot.replay(db)[0]
+            self.assertEqual(len(plan["aae_evidence"]), 5)
+            self.assertEqual([Path(m["source"]).name for m in plan["moves"]],
+                             ["IMG_0002 (1).HEIC", "IMG_0004 (1).HEIC"])
+            self.assertTrue(pilot.execute(db, self.state, False, confirm, per_file=True))
+        result = pilot.offline_summary(self.state, sidecars=True)
+        self.assertEqual(result["previously_applied"], 3)
+        self.assertEqual(result["sidecars"]["rename_proposals"], 3)
+        report.write_text("[]")
+        with pilot.locked(self.state) as db:
+            pilot.prepare(db, self.state, self.roots, 1, True, True)
+        self.assertEqual(pilot.offline_summary(self.state)["previously_applied"], 3)
+        with pilot.locked(self.state) as db:
+            pilot.previous_plan(db)
+            self.assertTrue(pilot.execute(db, self.state, True, confirm))
+            for item in plan["aae_evidence"]:
+                self.assertEqual(list(pilot.scan.signature(Path(item["path"]).stat())), item["sig"])
+        self.assertEqual(pilot.offline_summary(self.state)["previously_applied"], 1)
+
+    def test_aae_elsewhere_changed_support(self):
+        _, details = self.sidecar_fixture()
+        owner = Path(details[1]["camera_candidates"][1]["path"])
+        with pilot.locked(self.state) as db:
+            pilot.prepare(db, self.state, self.roots, 1, single_writer=True)
+            pilot.execute(db, self.state, False, confirm)
+            pilot.prepare(db, self.state, self.roots, None, True, True, aae_elsewhere=True)
+            before = pilot.last(db, "plan")
+            def change_owner(prompt):
+                owner.write_bytes(b"changed owner")
+                return confirm(prompt)
+            with self.assertRaisesRegex(ValueError, "AAE support"):
+                pilot.execute(db, self.state, False, change_owner, per_file=True)
+            self.assertEqual(pilot.replay(db)[1], 0)
+            self.assertTrue((self.month / "IMG_0002 (1).HEIC").exists())
+            Path(details[1]["path"]).write_bytes(b"changed edit")
+            with self.assertRaisesRegex(ValueError, "AAE support"):
+                pilot.prepare(db, self.state, self.roots, None, True, True, aae_elsewhere=True)
+            self.assertEqual(pilot.last(db, "plan"), before)
+
+    def test_offline_sidecar_breakdown(self):
+        report, details = self.sidecar_fixture()
         with pilot.locked(self.state) as db:
             self.start(db, 1)
         with patch.object(pilot.scan, "check_share", side_effect=AssertionError), \
