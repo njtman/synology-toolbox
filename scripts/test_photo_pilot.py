@@ -978,6 +978,53 @@ with patch.object(pilot.scan, 'check_state'), patch.object(pilot.scan, 'check_sh
         self.data["summary"]["files"] = len(rows)
         self.assertEqual(len(list(pilot.candidates(self.data, self.roots))), 2)
 
+    def test_video_move_preview_offline(self):
+        for n in range(20, 27):
+            clip = self.add_video(n, "2022:08:04 10:00:00", " (2)")
+            clip.update(size=123, action="move", destination=str(self.month / f"IMG_{n:04}.MOV"))
+            if n == 21:
+                clip["verified"] = True
+            if n == 22:
+                clip["tags"]["Keys:ContentIdentifier"] = "private"
+            if n == 23:
+                clip["tags"] = {}
+            if n == 24:
+                clip["action"] = "reunite"
+            if n == 25:
+                clip.update(preserved_suffix=True, destination=str(self.month / Path(clip["path"]).name))
+        self.data["files"].append(dict(path=str(self.month / "img_0026.mov"), ext="mov",
+                                       root=0, action="keep", tags={}))
+        self.data["summary"]["files"] += 1
+        self.report.write_text(json.dumps(self.data))
+        with pilot.locked(self.state) as db:
+            self.start(db, 1)
+            pilot.execute(db, self.state, False, confirm)
+        with patch.object(pilot.scan, "check_share", side_effect=AssertionError), \
+                patch.object(pilot, "directory", side_effect=AssertionError):
+            preview = pilot.offline_summary(self.state, video_moves=True)["video_moves"]
+        self.assertEqual(preview["assessed"], 6)
+        self.assertEqual(preview["passed_offline"], 2)
+        self.assertEqual(preview["passed_bytes"], 246)
+        self.assertEqual(preview["passed_names"], {"preserve_suffix": 1, "remove_suffix": 1})
+        self.assertEqual(preview["held"], {"duplicate_group": 1, "linked_or_held": 1,
+                                         "uncertain_or_mismatched_month": 1, "destination_conflict": 1})
+        self.assertNotIn("IMG_", json.dumps(preview))
+
+    def test_video_preview_tracks_pair_locations(self):
+        with pilot.locked(self.state) as db:
+            side, target = self.prepare_aae_pairs(db)
+            pilot.execute(db, self.state, False, confirm)
+            plan, count, _, _ = pilot.replay(db)
+            locations = {}
+            pilot.record_locations(plan, count, locations)
+            self.assertEqual(locations[str(side)], str(target))
+            self.assertEqual(len(locations), 2)
+        clip = self.add_video(1, "2022:08:04 10:00:00")
+        clip.update(size=99, action="move", destination=str(self.month / "IMG_0001.MOV"))
+        rows = [clip, dict(path=str(side), ext="aae", root=1, action="review")]
+        preview = pilot.video_move_preview(rows, self.roots, locations)
+        self.assertEqual(preview["held"], {"possible_destination_companion": 1})
+
     def test_video_exclusions_distinguish_shared_clips_and_photo_counts(self):
         boundary = self.add_video(1)
         boundary["tags"] = {"QuickTime:CreateDate": "2022:09:01 01:00:00"}

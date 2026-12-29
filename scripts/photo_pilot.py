@@ -379,7 +379,15 @@ def photo_sources(plan, count):
     return {m["source"] for m in plan["moves"][:count:step]}
 
 
-def completed_sources(db, ancestor, mount, inventory, aae_done=None):
+def record_locations(plan, done, locations):
+    """Project the completed journal prefix into the original inventory."""
+    mobile, other = map(Path, plan["mount"]["roots"])
+    for i, move in enumerate(plan["moves"][:done]):
+        root = other if plan.get("paired") and i % 2 else mobile
+        locations[str(root / move["source"])] = str(mobile / move["target"])
+
+
+def completed_sources(db, ancestor, mount, inventory, aae_done=None, locations=None):
     completed = set()
     while ancestor:
         earlier, done, pending, sigs = replay(db, ancestor)
@@ -388,6 +396,8 @@ def completed_sources(db, ancestor, mount, inventory, aae_done=None):
         require(all(sig[:3] == move["sig"][:3] for move, sig in zip(earlier["moves"], sigs)),
                 "Completed file identity differs from the journaled plan")
         photos = photo_sources(earlier, done)
+        if locations is not None:
+            record_locations(earlier, done, locations)
         completed.update(photos)
         if aae_done is not None and (earlier.get("aae_evidence") or earlier.get("paired")):
             aae_done.update(photos)
@@ -590,8 +600,67 @@ def sidecar_breakdown(files, cases, details, supporting=None, eligible_pairs=Non
     return result
 
 
+def video_move_preview(files, roots, locations):
+    """Estimate standalone moves using journaled paths and the saved inventory only."""
+    mobile, other = roots
+    occupied, companions, edits, source_stems = set(), set(), set(), set()
+    reserved = Counter()
+    for item in files:
+        path = Path(locations.get(item["path"], item["path"]))
+        occupied.add(scan.key(path))
+        if item.get("destination"):
+            reserved[scan.key(item["destination"])] += 1
+        if item["ext"] in scan.PHOTOS | scan.SIDECARS:
+            number = camera(scan.companion_stem(item))
+            if item["ext"] in scan.SIDECARS and number:
+                edits.add(number)
+            if path.is_relative_to(other):
+                source_stems.add((scan.key(path.parent), scan.COPY.sub("", scan.key(path.stem))))
+            companions.add((scan.key(path.parent), number or scan.key(path.stem)))
+
+    holds, formats, names = Counter(), Counter(), Counter()
+    passed = size = largest = 0
+    for item in files:
+        if item["root"] != 1 or item["ext"] not in scan.VIDEOS or item["action"] != "move":
+            continue
+        formats[item["ext"]] += 1
+        src, dst = Path(item["path"]), Path(item.get("destination") or "")
+        number = camera(src.stem)
+        month = scan.capture_month(item["tags"])
+        clean = scan.COPY.sub("", src.stem) + src.suffix
+        if (not src.is_relative_to(other) or not dst.is_relative_to(mobile)
+                or ".." in src.parts + dst.parts or src.suffix.lower()[1:] != item["ext"]
+                or dst.name != (src.name if item.get("preserved_suffix") else clean)):
+            holds["unexpected_path"] += 1
+        elif not month or month != scan.folder_month(dst.parent.relative_to(mobile).parts):
+            holds["uncertain_or_mismatched_month"] += 1
+        elif item.get("verified") or item.get("retained"):
+            holds["duplicate_group"] += 1
+        elif (item.get("reasons") or any(item.get(k) for k in
+                ("partner", "related", "association", "still_image_time"))
+                or any(k.split(":")[-1] in {"ContentIdentifier", "MediaGroupUUID", "StillImageTime"}
+                       and v not in (None, "") for k, v in item["tags"].items())):
+            holds["linked_or_held"] += 1
+        elif scan.key(dst) in occupied or reserved[scan.key(dst)] != 1:
+            holds["destination_conflict"] += 1
+        elif (scan.key(dst.parent), number or scan.key(dst.stem)) in companions:
+            holds["possible_destination_companion"] += 1
+        elif (scan.key(src.parent), scan.key(Path(clean).stem)) in source_stems:
+            holds["possible_source_companion"] += 1
+        elif number in edits:
+            holds["sidecar_number"] += 1
+        else:
+            passed += 1
+            size += item["size"]
+            largest = max(largest, item["size"])
+            names["preserve_suffix" if item.get("preserved_suffix") else
+                  "unchanged" if src.name == dst.name else "remove_suffix"] += 1
+    return dict(assessed=sum(formats.values()), by_extension=formats, held=holds,
+                passed_offline=passed, passed_names=names, passed_bytes=size, largest_passed_bytes=largest)
+
+
 def offline_summary(state, *, exclusions=False, different_months=False, sidecars=False,
-                    separated_clocks=False):
+                    separated_clocks=False, video_moves=False):
     require(state.is_dir(), "No local scan state")
     scan.check_state(state)
     journal = state / "pilot.sqlite"
@@ -603,7 +672,11 @@ def offline_summary(state, *, exclusions=False, different_months=False, sidecars
             require(pending is None, "Interrupted operation. Run status first")
             photos = photo_sources(plan, done)
             aae_done = photos.copy() if plan.get("aae_evidence") or plan.get("paired") else set()
-            completed = completed_sources(db, plan.get("parent"), plan["mount"], plan["inventory"], aae_done)
+            locations = {} if video_moves else None
+            completed = completed_sources(db, plan.get("parent"), plan["mount"], plan["inventory"],
+                                          aae_done, locations)
+            if video_moves:
+                record_locations(plan, done, locations)
             completed.update(photos)
         report = latest(state)
         require(report.parent.name == plan["inventory"], "Newer scan. Do not mix plan histories")
@@ -629,6 +702,8 @@ def offline_summary(state, *, exclusions=False, different_months=False, sidecars
         result = dict(offline=True, original_rename_proposals=total, previously_applied=len(completed),
                       eligible_before_live_checks=len(eligible - completed),
                       outside_standalone_filter=total - len(eligible))
+        if video_moves:
+            result["video_moves"] = video_move_preview(data["files"], roots, locations)
         if different_months:
             result["different_months"] = dict(assessed=sum(outcomes.values()),
                 previously_applied=len(extra & completed), remaining=len(extra - completed),
@@ -1239,6 +1314,8 @@ def main():
     summary.add_argument("--exclusions", action="store_true", help="Explain skipped rename proposals by cause")
     summary.add_argument("--sidecars", action="store_true",
                          help="Cross-check blocked camera numbers with saved AAE timing leads offline")
+    summary.add_argument("--video-moves", action="store_true",
+                         help="Preview standalone video relocations against journaled paths offline")
     for command in (follow, summary):
         group = command.add_mutually_exclusive_group()
         if command is follow:
@@ -1265,7 +1342,7 @@ def main():
     if args.command == "summary":
         print(json.dumps(offline_summary(state, exclusions=args.exclusions, sidecars=args.sidecars,
                                          different_months=args.different_months,
-                                         separated_clocks=args.separated_clocks), indent=2))
+                                         separated_clocks=args.separated_clocks, video_moves=args.video_moves), indent=2))
         return
     with locked(state) as db:
         if args.command in ("probe", "prepare"):

@@ -193,3 +193,9 @@ caffeinate -i python3 scripts/photo_pilot.py next --separated-clocks --all
 Review the private list. Only same-folder photo renames should appear. The pilot checks supporting video signatures at preparation and again after approval. No video is moved or assigned a date. In single-writer mode another writer can still overwrite or create a destination during a rename.
 
 For a successfully prepared, unstarted single-writer batch, use `caffeinate -i python3 scripts/photo_pilot.py apply --per-file`. Check the offline counts again after completion. If interrupted, run `python3 scripts/photo_pilot.py status` before deciding whether to resume with ordinary `apply` or reverse this plan with `rollback`.
+
+## 12. Preview standalone video relocations offline
+
+Run `python3 scripts/photo_pilot.py summary --video-moves` and inspect `video_moves`. This reads the saved inventory and local journal, including completed photo and AAE operations. It covers only video move proposals in Other. Live Photo reunifications, quarantine and review stay separate.
+
+Each proposal gets one outcome. The preview checks paths, capture month, duplicate and linked-media flags, occupied or competing destinations, possible companions and shared sidecar numbers. Shared numbers are conservative holds for investigation. The name and byte totals cover proposals that passed these offline checks. Bytes describe file sizes, not transfer volume. The summary cannot see unrecorded changes on the share. It creates no execution plan and moves no files.
