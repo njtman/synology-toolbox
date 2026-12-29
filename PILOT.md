@@ -223,3 +223,9 @@ For the one-file test, run `python3 scripts/photo_pilot.py rollback`, then `pyth
 After the pilot passes, prepare ten videos with `next --video-moves --limit 10`. This includes the reversed pilot if still eligible. Review, apply and check playback. Use `summary --video-moves` for offline counts, including previously applied videos separately from photo renames. For the remaining batch use `next --video-moves --all`, check the private list and use ordinary `apply`. Keep the Mac awake during long operations.
 
 A failure leaves earlier verified moves in place. Keep the journal, run `status` and stop if reconciliation fails. After successful reconciliation, ordinary `apply` resumes forward work or `rollback` reverses the completed portion of the current plan in reverse order. Continue interrupted rollbacks with `rollback`. Both directions check each video immediately before and after moving it.
+
+## 14. Preview Live Photo reunifications offline
+
+Run `python3 scripts/photo_pilot.py summary --live-photos` and inspect `live_photos`. This reads the original inventory and journal, including later standalone video moves. It checks only existing reunification proposals. Each must have a unique still and MOV with a shared content identifier, reciprocal partner records and a compatible capture month. The preview flags conflicting paths and additional files sharing the same stem in either folder.
+
+The proposed MOV takes the existing still's exact stem, including any numbered suffix. The still stays in place. `numbered_stills_preserved` overlaps the movie name counts. Each held pair has one primary reason. The preview does not access the share, prepare a plan, or test playback in Synology Photos.

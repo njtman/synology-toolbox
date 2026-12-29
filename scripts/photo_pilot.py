@@ -669,8 +669,64 @@ def video_move_preview(files, roots, locations, choices=None):
                 passed_offline=passed, passed_names=names, passed_bytes=size, largest_passed_bytes=largest)
 
 
+def live_photo_preview(files, roots, locations):
+    """Assess MOV-only reunification at the existing still's exact basename."""
+    mobile, other = roots
+    matches, _ = scan.identify_pairs(files)
+    stills = {group[1]["path"]: group[0] for kind, group in matches if kind == "split_between_roots"}
+    occupied, reserved, neighbors = Counter(), Counter(), Counter()
+    for item in files:
+        path = Path(locations.get(item["path"], item["path"]))
+        occupied[scan.key(path)] += 1
+        if item.get("destination"):
+            reserved[scan.key(item["destination"])] += 1
+        if item["ext"] in scan.PHOTOS | scan.VIDEOS | scan.SIDECARS:
+            stem = scan.companion_stem(dict(path=path, ext=item["ext"]))
+            neighbors[scan.key(path.parent), stem] += 1
+
+    holds, names, extensions = Counter(), Counter(), Counter()
+    size = numbered = 0
+    for movie in files:
+        if movie["action"] != "reunite":
+            continue
+        photo = stills.get(movie["path"])
+        if (not photo or movie.get("partner") != photo["path"]
+                or photo.get("partner") != movie["path"]):
+            holds["identifier_or_partner_mismatch"] += 1
+            continue
+        still, clip = Path(photo["path"]), Path(movie["path"])
+        target = still.with_suffix(clip.suffix)
+        months = {scan.capture_month(i["tags"]) for i in (photo, movie)} - {None}
+        if (photo["root"] != 0 or movie["root"] != 1 or not still.is_relative_to(mobile)
+                or not clip.is_relative_to(other) or ".." in still.parts + clip.parts
+                or clip.suffix.lower() != ".mov" or still.suffix.lower()[1:] != photo["ext"]
+                or str(target) != movie.get("destination")
+                or scan.key(scan.COPY.sub("", still.stem)) != scan.key(scan.COPY.sub("", clip.stem))):
+            holds["unexpected_path"] += 1
+        elif photo["action"] != "keep" or any(i.get(k) for i in (photo, movie)
+                for k in ("reasons", "verified", "retained", "related", "association")):
+            holds["linked_or_held"] += 1
+        elif photo["path"] in locations or movie["path"] in locations:
+            holds["already_relocated"] += 1
+        elif not months or months != {scan.folder_month(still.parent.relative_to(mobile).parts)}:
+            holds["capture_month_mismatch"] += 1
+        elif occupied[scan.key(target)] or reserved[scan.key(target)] != 1:
+            holds["destination_conflict"] += 1
+        elif any(neighbors[scan.key(p.parent), scan.key(p.stem)] != 1 for p in (still, clip)):
+            holds["additional_same_stem_file"] += 1
+        else:
+            names["unchanged" if clip.name == target.name else "match_still_name"] += 1
+            extensions[photo["ext"]] += 1
+            numbered += bool(scan.COPY.search(still.stem))
+            size += movie["size"]
+    passed = sum(names.values())
+    return dict(assessed=passed + sum(holds.values()), passed_offline=passed, held=holds,
+                passed_movie_names=names, numbered_stills_preserved=numbered,
+                passed_still_formats=extensions, passed_movie_bytes=size)
+
+
 def offline_summary(state, *, exclusions=False, different_months=False, sidecars=False,
-                    separated_clocks=False, video_moves=False):
+                    separated_clocks=False, video_moves=False, live_photos=False):
     require(state.is_dir(), "No local scan state")
     scan.check_state(state)
     journal = state / "pilot.sqlite"
@@ -682,10 +738,10 @@ def offline_summary(state, *, exclusions=False, different_months=False, sidecars
             require(pending is None, "Interrupted operation. Run status first")
             photos = photo_sources(plan, done)
             aae_done = photos.copy() if plan.get("aae_evidence") or plan.get("paired") else set()
-            locations = {} if video_moves else None
+            locations = {} if video_moves or live_photos else None
             completed = completed_sources(db, plan.get("parent"), plan["mount"], plan["inventory"],
                                           aae_done, locations)
-            if video_moves:
+            if locations is not None:
                 record_locations(plan, done, locations)
             completed.update(photos)
         report = latest(state)
@@ -714,6 +770,8 @@ def offline_summary(state, *, exclusions=False, different_months=False, sidecars
                       outside_standalone_filter=total - len(eligible))
         if video_moves:
             result["video_moves"] = video_move_preview(data["files"], roots, locations)
+        if live_photos:
+            result["live_photos"] = live_photo_preview(data["files"], roots, locations)
         if different_months:
             result["different_months"] = dict(assessed=sum(outcomes.values()),
                 previously_applied=len(extra & completed), remaining=len(extra - completed),
@@ -1520,6 +1578,8 @@ def main():
                          help="Cross-check blocked camera numbers with saved AAE timing leads offline")
     summary.add_argument("--video-moves", action="store_true",
                          help="Preview standalone video relocations against journaled paths offline")
+    summary.add_argument("--live-photos", action="store_true",
+                         help="Check proposed Live Photo reunifications against journaled paths offline")
     for command in (follow, summary):
         group = command.add_mutually_exclusive_group()
         if command is follow:
@@ -1548,7 +1608,8 @@ def main():
     if args.command == "summary":
         print(json.dumps(offline_summary(state, exclusions=args.exclusions, sidecars=args.sidecars,
                                          different_months=args.different_months,
-                                         separated_clocks=args.separated_clocks, video_moves=args.video_moves), indent=2))
+                                         separated_clocks=args.separated_clocks, video_moves=args.video_moves,
+                                         live_photos=args.live_photos), indent=2))
         return
     with locked(state) as db:
         if args.command in ("probe", "prepare"):

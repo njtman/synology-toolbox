@@ -1105,6 +1105,45 @@ with patch.object(pilot.scan, 'check_state'), patch.object(pilot.scan, 'check_sh
             self.assertEqual(pilot.reconcile(db)[1], 1)
             self.assertFalse(src.exists())
 
+    def test_live_photo_preview_offline(self):
+        for i in (2, 3, 4, 5, 6):
+            still = self.data["files"][i]
+            clip = self.add_video(i, None, " (1)" if i == 3 else "")
+            still.update(action="keep", partner=clip["path"])
+            del still["destination"]
+            still["tags"]["Apple:ContentIdentifier"] = f"private-{i}"
+            clip.update(action="reunite", partner=still["path"], size=100,
+                        destination=str(Path(still["path"]).with_suffix(".MOV")))
+            clip["tags"]["Keys:ContentIdentifier"] = f"PRIVATE-{i}"
+            if i == 4:
+                clip["tags"]["Keys:ContentIdentifier"] = "different"
+            if i == 5:
+                clip["tags"]["Keys:CreationDate"] = "2020:04:01 12:00:00"
+            if i == 6:
+                clip["partner"] = "wrong"
+        self.report.write_text(json.dumps(self.data))
+        with pilot.locked(self.state) as db:
+            self.start(db, 1)
+            pilot.execute(db, self.state, False, confirm)
+        with patch.object(pilot.scan, "check_share", side_effect=AssertionError), \
+                patch.object(pilot, "directory", side_effect=AssertionError):
+            result = pilot.offline_summary(self.state, live_photos=True)
+        preview = result["live_photos"]
+        self.assertEqual(preview["assessed"], 5)
+        self.assertEqual(preview["held"], {"identifier_or_partner_mismatch": 2, "capture_month_mismatch": 1})
+        self.assertEqual(preview["passed_movie_names"], {"unchanged": 1, "match_still_name": 1})
+        self.assertEqual(preview["numbered_stills_preserved"], 2)
+        self.assertEqual(preview["passed_movie_bytes"], 200)
+        self.assertNotIn("IMG_", json.dumps(preview))
+        self.assertNotIn("private-", json.dumps(preview))
+        files = list(self.data["files"])
+        occupied = self.add_video(77)
+        files.append(occupied)
+        locations = {occupied["path"]: str(self.month / "img_0002 (1).mov")}
+        preview = pilot.live_photo_preview(files, self.roots, locations)
+        self.assertEqual(preview["held"]["destination_conflict"], 1)
+        self.assertEqual(preview["passed_offline"], 1)
+
     def test_video_move_preview_offline(self):
         for n in range(20, 27):
             clip = self.add_video(n, "2022:08:04 10:00:00", " (2)")
