@@ -1,17 +1,17 @@
 ---
 name: synology-generate-previews
-description: Safely traverse existing Synology Photos year/month folders in a connected Chrome browser so Synology Image Assistant can generate missing HEIC, HEIF, and HEVC previews. Use when a user wants to process an imported Synology Photos library, resume preview generation, work around the 120-item Generate Preview limit, diagnose incomplete thumbnail traversal, or report broken media without modifying originals.
+description: Browse imported Synology Photos folders in connected Chrome so Image Assistant can generate missing HEIC, HEIF and HEVC previews. Use for broad generation, resuming a browsing pass, and checking folder coverage.
 ---
 
 # Synology Generate Previews
 
-Use the user's authenticated Chrome session to expose every media tile to Synology Image Assistant. Traverse folders conservatively, verify every item against Synology's folder count, and never modify originals.
+Expose every tile in the requested folders to Image Assistant. Browsing can trigger automatic generation. It cannot force replacement of a failed preview. For requests to audit or repair broken thumbnails, use `synology-repair-previews` instead. Never substitute a generation pass for targeted repair.
 
 ## Required setup
 
-- Use the Browser skill and select Chrome explicitly. Do not substitute the in-app browser.
+- Select Chrome explicitly through the available browser controls. Do not substitute the in-app browser.
 - Require Synology Photos to be signed in in that Chrome profile.
-- Require Synology Image Assistant to be installed and enabled in the same Chrome profile.
+- Keep the Synology Image Assistant desktop app running and its extension enabled in the same Chrome profile.
 - Ask the user to keep the Mac plugged in, awake, unlocked, and Chrome open. Do not promise progress while the screen is locked or the Mac is asleep.
 - Start in a year or month folder. Ask for a starting point only when it cannot be inferred safely.
 
@@ -19,11 +19,11 @@ Read [references/browser-workflow.md](references/browser-workflow.md) before con
 
 ## Safety boundary
 
-Only navigate folders and scroll the photo grid. Never select, delete, move, copy, rename, rotate, download, upload, generate previews manually, change a folder cover, or alter metadata. Avoid opening individual media. If a lightbox opens accidentally, use its Back control and resume the current month from the top.
+Only navigate folders and scroll the photo grid. Never select items, invoke Generate Preview, delete, move, copy, rename, rotate, download, upload, change folder covers, or edit media or metadata. Avoid opening individual media. If a lightbox opens accidentally, use its Back control and restart the month.
 
-Do not inspect or persist cookies, storage, credentials, NAS tokens, or private URLs. Do not include personal filenames in the skill package or source control. Reporting filenames explicitly marked broken is acceptable in the live task unless the user asks for redaction.
+Do not inspect or persist cookies, storage, credentials, NAS tokens, or private URLs. Do not include personal filenames in the skill package or source control. Report aggregate counts by default.
 
-## Run the workflow
+## General browsing workflow
 
 1. Connect to the user's Chrome browser and reuse the existing Synology Photos tab.
 2. Confirm the target year/month and read the folder total from `[data-testid="folder-wall-footer"]`.
@@ -42,7 +42,7 @@ Example module loading pattern; replace `<skill-directory>` with this skill's ab
 var scanner = await import("file://<skill-directory>/scripts/preview-scanner.mjs");
 globalThis.previewState = scanner.createScanState(2024, "08", 1044);
 var checkpoint = await scanner.runMicroBatch(synologyTab, globalThis.previewState);
-nodeRepl.write(checkpoint);
+nodeRepl.write(checkpoint.summary);
 ```
 
 Keep each browser-control call bounded. Do not run an entire large year in one call.

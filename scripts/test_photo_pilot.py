@@ -1105,6 +1105,225 @@ with patch.object(pilot.scan, 'check_state'), patch.object(pilot.scan, 'check_sh
             self.assertEqual(pilot.reconcile(db)[1], 1)
             self.assertFalse(src.exists())
 
+    def live_setup(self, db):
+        files = self.data["files"]
+        for n in (2, 3, 4):
+            still = files[n]
+            path = Path(still["path"])
+            if n == 4:
+                path = path.rename(Path(still["destination"]))
+                still.update(path=str(path), sig=pilot.scan.signature(path.stat()))
+            clip = self.add_video(n, None, "" if n == 4 else " (1)")
+            still.update(action="keep", partner=clip["path"])
+            del still["destination"]
+            still["tags"]["Apple:ContentIdentifier"] = f"id-{n}"
+            clip.update(action="reunite", partner=str(path), size=clip["sig"][1],
+                        destination=str(path.with_suffix(".MOV")))
+            clip["tags"]["Keys:ContentIdentifier"] = f"ID-{n}"
+        conflict = self.month / "IMG_0003.MOV"
+        conflict.write_bytes(b"occupied")
+        files.append(dict(path=str(conflict), ext="mov", root=0, action="keep", tags={}))
+        self.data["summary"]["files"] = len(files)
+        self.report.write_text(json.dumps(self.data))
+        self.start_single(db)
+        self.stack.enter_context(patch.object(pilot.scan, "metadata",
+            side_effect=lambda items: {i["path"]: i["tags"] for i in items}))
+
+    def start_single(self, db):
+        pilot.prepare(db, self.state, self.roots, 1, single_writer=True)
+        pilot.execute(db, self.state, False, confirm)
+
+    def test_live_competing_names_across_batches(self):
+        files = []
+        for n in (1, 2):
+            still = self.month / f"IMG_7777 ({n}).HEIC"
+            clip = self.roots[1] / f"IMG_7777 ({n}).MOV"
+            tags = {"Apple:ContentIdentifier": str(n), "ExifIFD:DateTimeOriginal": "2022:08:12 12:00:00"}
+            files.append(dict(path=str(still), root=0, ext="heic", action="keep", tags=tags, partner=str(clip)))
+            files.append(dict(path=str(clip), root=1, ext="mov", action="reunite", tags=tags,
+                              size=100, partner=str(still), destination=str(still.with_suffix(".MOV"))))
+        result = pilot.live_photo_preview(files, self.roots, {})
+        self.assertEqual(result["cleanup"], {"preserve_suffix": 2})
+        result = pilot.live_photo_preview(files, self.roots, {files[1]["path"]: files[1]["destination"]})
+        self.assertEqual(result["previously_applied"], 1)
+        self.assertEqual(result["cleanup"], {"preserve_suffix": 1})
+
+    def test_live_movie_change_stops_before_still_rename(self):
+        with pilot.locked(self.state) as db:
+            self.live_setup(db)
+            pilot.prepare(db, self.state, self.roots, None, True, True, live_photos=True)
+            (self.roots[1] / "IMG_0002 (1).MOV").write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                pilot.execute(db, self.state, False, confirm, per_file=True)
+            self.assertEqual(pilot.replay(db)[1], 0)
+            self.assertTrue((self.month / "IMG_0002 (1).HEIC").exists())
+
+    def test_journal_dashboard_offline(self):
+        from photo_dashboard import dashboard_snapshot, render_dashboard
+        with pilot.locked(self.state) as db:
+            self.live_setup(db)
+            pilot.prepare(db, self.state, self.roots, 1, True, True, live_photos=True)
+            pilot.execute(db, self.state, False, confirm)
+        data = json.loads(self.report.read_text())
+        data["summary"]["skipped"] = {}
+        for item in data["files"]:
+            item.setdefault("size", item.get("sig", [0, 8])[1])
+        data["files"][7].update(action="quarantine", retained=data["files"][0]["path"])
+        self.report.write_text(json.dumps(data))
+        original = render_dashboard(self.report, data).read_text().split("photo-review:")[1][:64]
+        with patch.object(pilot.scan, "check_share", side_effect=AssertionError), \
+                patch.object(pilot, "directory", side_effect=AssertionError):
+            report, projected = dashboard_snapshot(self.state, self.report)
+            output = render_dashboard(report, projected).read_text()
+        self.assertEqual(output.split("photo-review:")[1][:64], original)
+        payload = json.loads(output.split('id="data">')[1].split("</script>")[0])
+        self.assertEqual(payload["progress"]["operations"], {"renames": 1, "live_pairs": 1, "live_stills": 1})
+        self.assertEqual(payload["progress"]["totals"]["completed"], 3)
+        rows = payload["files"]
+        self.assertEqual(rows[7]["retained"], str(self.target))
+        self.assertEqual(rows[7]["action"], "quarantine")
+        self.assertEqual(rows[2]["partner"], rows[12]["path"])
+        self.assertEqual(rows[12]["root"], 0)
+        self.assertNotIn("destination", rows[12])
+        self.assertEqual(rows[12]["original_path"], data["files"][12]["path"])
+        self.assertEqual(rows[1]["action"], "review")
+        self.assertNotIn("sig", rows[0])
+        with pilot.locked(self.state) as db:
+            pilot.execute(db, self.state, True, confirm)
+        _, projected = dashboard_snapshot(self.state, self.report)
+        self.assertEqual(projected["progress"]["operations"], {"renames": 1})
+        self.assertEqual(projected["files"][12]["action"], "review")
+        self.assertEqual(projected["files"][12]["root"], 1)
+        with pilot.locked(self.state) as db:
+            pilot.record(db, "intent", index=0, reverse=False)
+        with self.assertRaisesRegex(ValueError, "Unresolved"):
+            dashboard_snapshot(self.state, self.report)
+
+    def test_live_roundtrip_mixed_and_history(self):
+        with pilot.locked(self.state) as db:
+            self.live_setup(db)
+            pilot.prepare(db, self.state, self.roots, 1, True, True, live_photos=True)
+            self.assertEqual(len(pilot.replay(db)[0]["moves"]), 2)
+            self.assertFalse(pilot.execute(db, self.state, False, lambda _: ""))
+            self.assertTrue(pilot.execute(db, self.state, False, confirm))
+            self.assertEqual(pilot.reconcile(db)[1], 2)
+            self.assertTrue((self.month / "IMG_0002.HEIC").exists())
+            self.assertTrue((self.month / "IMG_0002.MOV").exists())
+        result = pilot.offline_summary(self.state, live_photos=True)
+        self.assertEqual(result["previously_applied"], 1)
+        self.assertEqual(result["live_photos"]["previously_applied"], 1)
+        with pilot.locked(self.state) as db:
+            self.assertTrue(pilot.execute(db, self.state, True, confirm))
+            self.assertTrue((self.month / "IMG_0002 (1).HEIC").exists())
+            self.assertTrue((self.roots[1] / "IMG_0002 (1).MOV").exists())
+            pilot.prepare(db, self.state, self.roots, None, True, True, live_photos=True)
+            self.assertEqual(len(pilot.replay(db)[0]["moves"]), 4)
+            self.assertTrue(pilot.execute(db, self.state, False, confirm, per_file=True))
+            self.assertEqual(pilot.reconcile(db)[1], 4)
+            self.assertEqual((self.month / "IMG_0003.MOV").read_bytes(), b"occupied")
+            self.assertTrue((self.month / "IMG_0003 (1).MOV").exists())
+            self.assertTrue((self.month / "IMG_0004.MOV").exists())
+            pilot.prepare(db, self.state, self.roots, 1, True, True)
+        summary = pilot.offline_summary(self.state, live_photos=True)
+        self.assertEqual(summary["live_photos"]["previously_applied"], 3)
+        self.assertEqual(summary["live_photos"]["passed_offline"], 0)
+        with pilot.locked(self.state) as db:
+            pilot.previous_plan(db)
+            self.assertTrue(pilot.execute(db, self.state, True, confirm))
+            self.assertEqual(pilot.reconcile(db)[1], 0)
+            self.assertTrue((self.roots[1] / "IMG_0004.MOV").exists())
+
+    def test_live_interrupt_resume_and_reverse(self):
+        rename = pilot.os.rename
+        def interrupted(*args, **kwargs):
+            rename(*args, **kwargs)
+            raise KeyboardInterrupt
+        with pilot.locked(self.state) as db:
+            self.live_setup(db)
+            pilot.prepare(db, self.state, self.roots, 1, True, True, live_photos=True)
+        for reverse in (False, True):
+            with pilot.locked(self.state) as db:
+                with patch.object(pilot.os, "rename", interrupted), self.assertRaises(KeyboardInterrupt):
+                    pilot.execute(db, self.state, reverse, confirm)
+            with pilot.locked(self.state) as db:
+                self.assertEqual(pilot.reconcile(db)[1], 1)
+            with self.assertRaisesRegex(ValueError, "Partial Live Photo"):
+                pilot.offline_summary(self.state, live_photos=True)
+            with pilot.locked(self.state) as db:
+                self.assertTrue(pilot.execute(db, self.state, reverse, confirm))
+                self.assertEqual(pilot.reconcile(db)[1], 0 if reverse else 2)
+
+    def test_live_identifier_conflict_and_late_companion(self):
+        with pilot.locked(self.state) as db:
+            self.live_setup(db)
+            before = pilot.last(db, "plan")
+            with patch.object(pilot.scan, "metadata", side_effect=lambda items: {
+                    i["path"]: {"Apple:ContentIdentifier": "changed"} for i in items}):
+                with self.assertRaisesRegex(ValueError, "identifier differs"):
+                    pilot.prepare(db, self.state, self.roots, 1, True, True, live_photos=True)
+            self.assertEqual(pilot.last(db, "plan"), before)
+            occupied = self.month / "IMG_0002.HEIC"
+            occupied.write_bytes(b"live conflict")
+            pilot.prepare(db, self.state, self.roots, 1, True, True, live_photos=True)
+            self.assertEqual(len(pilot.replay(db)[0]["moves"]), 1)
+            (self.roots[1] / "IMG_0002 (1).jpg").write_bytes(b"unexpected")
+            with self.assertRaisesRegex(ValueError, "companion in source"):
+                pilot.execute(db, self.state, False, confirm)
+            self.assertEqual(occupied.read_bytes(), b"live conflict")
+            self.assertTrue((self.roots[1] / "IMG_0002 (1).MOV").exists())
+
+    def test_live_target_occupied_after_approval(self):
+        with pilot.locked(self.state) as db:
+            self.live_setup(db)
+            pilot.prepare(db, self.state, self.roots, None, True, True, live_photos=True)
+            def occupy(prompt):
+                (self.month / "IMG_0002.MOV").write_bytes(b"unrelated")
+                return confirm(prompt)
+            with self.assertRaises(ValueError):
+                pilot.execute(db, self.state, False, occupy, per_file=True)
+            self.assertEqual(pilot.replay(db)[1], 0)
+            self.assertTrue((self.month / "IMG_0002 (1).HEIC").exists())
+
+    def test_live_photo_preview_offline(self):
+        for i in (2, 3, 4, 5, 6):
+            still = self.data["files"][i]
+            clip = self.add_video(i, None, " (1)" if i == 3 else "")
+            still.update(action="keep", partner=clip["path"])
+            del still["destination"]
+            still["tags"]["Apple:ContentIdentifier"] = f"private-{i}"
+            clip.update(action="reunite", partner=still["path"], size=100,
+                        destination=str(Path(still["path"]).with_suffix(".MOV")))
+            clip["tags"]["Keys:ContentIdentifier"] = f"PRIVATE-{i}"
+            if i == 4:
+                clip["tags"]["Keys:ContentIdentifier"] = "different"
+            if i == 5:
+                clip["tags"]["Keys:CreationDate"] = "2020:04:01 12:00:00"
+            if i == 6:
+                clip["partner"] = "wrong"
+        self.report.write_text(json.dumps(self.data))
+        with pilot.locked(self.state) as db:
+            self.start(db, 1)
+            pilot.execute(db, self.state, False, confirm)
+        with patch.object(pilot.scan, "check_share", side_effect=AssertionError), \
+                patch.object(pilot, "directory", side_effect=AssertionError):
+            result = pilot.offline_summary(self.state, live_photos=True)
+        preview = result["live_photos"]
+        self.assertEqual(preview["assessed"], 5)
+        self.assertEqual(preview["held"], {"identifier_or_partner_mismatch": 2, "capture_month_mismatch": 1})
+        self.assertEqual(preview["passed_movie_names"], {"unchanged": 1, "match_still_name": 1})
+        self.assertEqual(preview["numbered_stills_preserved"], 0)
+        self.assertEqual(preview["cleanup"], {"remove_suffix": 2})
+        self.assertEqual(preview["passed_movie_bytes"], 200)
+        self.assertNotIn("IMG_", json.dumps(preview))
+        self.assertNotIn("private-", json.dumps(preview))
+        files = list(self.data["files"])
+        occupied = self.add_video(77)
+        files.append(occupied)
+        locations = {occupied["path"]: str(self.month / "img_0002 (1).mov")}
+        preview = pilot.live_photo_preview(files, self.roots, locations)
+        self.assertEqual(preview["held"]["destination_conflict"], 1)
+        self.assertEqual(preview["passed_offline"], 1)
+
     def test_video_move_preview_offline(self):
         for n in range(20, 27):
             clip = self.add_video(n, "2022:08:04 10:00:00", " (2)")

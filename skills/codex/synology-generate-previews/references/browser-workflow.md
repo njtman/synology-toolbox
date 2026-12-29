@@ -2,10 +2,10 @@
 
 ## Preflight
 
-1. Read and follow the installed Browser skill.
+1. Follow the available browser control documentation. Use the installed Browser skill when available.
 2. Select Chrome explicitly and read its complete browser documentation when required.
 3. Reuse the authenticated Synology Photos tab. Never expose its URL because it may contain a session token.
-4. Confirm with the user that Synology Image Assistant is installed in this Chrome profile.
+4. Keep Image Assistant running with its Chrome extension enabled.
 5. Warn that macOS lock or sleep can suspend visible rendering, browser control, or Image Assistant.
 
 ## Folder navigation

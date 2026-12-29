@@ -16,6 +16,12 @@
   <div class="intro"><div><h1>Archive review</h1><div id="source"></div></div>
     <div id="total"></div>
   </div>
+  <section id="journal" hidden aria-label="Pilot journal">
+    <div class="summary"><div><small>Outstanding files</small><strong id="remaining"></strong><span id="split"></span></div>
+      <div class="progress"><div><span id="resolved"></span><b id="percent"></b></div><progress id="meter"></progress></div>
+    </div>
+    <div id="milestones"></div>
+  </section>
   <section class="card" aria-label="Archive totals">
     <div id="actions"></div>
     <div id="distribution" aria-hidden="true"></div>
@@ -57,7 +63,7 @@
       <table><thead><tr>
         <th><button data-sort="name">Current file</button></th>
         <th><button data-sort="action">Action</button></th>
-        <th>Proposed location or reason</th>
+        <th>Location or reason</th>
         <th><button data-sort="month">Capture</button></th>
         <th><button data-sort="size">Size</button></th><th></th>
       </tr></thead><tbody id="records"></tbody></table>
