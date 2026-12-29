@@ -699,6 +699,103 @@ with patch.object(pilot.scan, 'check_state'), patch.object(pilot.scan, 'check_sh
         report.write_text(json.dumps(details))
         return report, details
 
+    def prepare_aae_pairs(self, db, limit=1):
+        report, details = self.sidecar_fixture()
+        # Include an eligible pair with an unrelated video and a prefix-O edit.
+        entry = details[3]
+        rows = entry["camera_candidates"]
+        rows[0]["raw_seconds"], rows[1]["raw_seconds"] = 18000, 999999
+        old = Path(entry["path"])
+        new = old.with_name("IMG_O0004.aae")
+        old.rename(new)
+        edit = next(i for i in self.data["files"] if i["path"] == str(old))
+        edit.update(path=str(new), sig=pilot.scan.signature(new.stat()))
+        entry["path"] = str(new)
+        for row in rows:
+            row["same_copy"] = False
+        report.write_text(json.dumps(details))
+        self.report.write_text(json.dumps(self.data))
+        pilot.prepare(db, self.state, self.roots, 1, single_writer=True)
+        pilot.execute(db, self.state, False, confirm)
+        pilot.prepare(db, self.state, self.roots, limit, True, True, paired=True)
+        return Path(details[0]["path"]), self.month / "IMG_O0001.aae"
+
+    def test_aae_pair_pilot_then_bulk(self):
+        with pilot.locked(self.state) as db:
+            side, target = self.prepare_aae_pairs(db)
+            self.assertTrue(side.exists())
+            self.assertFalse(target.exists())
+            self.assertFalse(pilot.execute(db, self.state, False, lambda _: ""))
+            self.assertTrue(pilot.execute(db, self.state, False, confirm))
+            self.assertEqual(pilot.reconcile(db)[1], 2)
+            self.assertEqual(target.read_bytes(), b"support")
+            self.assertFalse(side.exists())
+            self.assertEqual((self.month / "IMG_0001.HEIC").read_bytes(), b"example 1")
+        summary = pilot.offline_summary(self.state, sidecars=True)
+        self.assertEqual(summary["previously_applied"], 2)
+        self.assertEqual(summary["sidecars"]["coordinated"]["eligible_before_live_checks"], 1)
+        with pilot.locked(self.state) as db:
+            self.assertTrue(pilot.execute(db, self.state, True, confirm))
+            self.assertEqual(side.read_bytes(), b"support")
+            self.assertFalse(target.exists())
+            pilot.prepare(db, self.state, self.roots, None, True, True, paired=True)
+            self.assertTrue(pilot.execute(db, self.state, False, confirm, per_file=True))
+            self.assertEqual(pilot.reconcile(db)[1], 4)
+            self.assertTrue((self.month / "IMG_O0004.aae").is_file())
+            self.assertFalse((self.roots[1] / "IMG_O0004.aae").exists())
+            pilot.prepare(db, self.state, self.roots, 1, True, True)
+        self.assertEqual(pilot.offline_summary(self.state)["previously_applied"], 3)
+        with pilot.locked(self.state) as db:
+            pilot.previous_plan(db)
+            self.assertTrue(pilot.execute(db, self.state, True, confirm))
+            self.assertTrue((self.roots[1] / "IMG_O0004.aae").is_file())
+            self.assertTrue(self.target.exists())
+
+    def test_aae_pair_interrupted_both_directions(self):
+        rename = pilot.os.rename
+        def interrupt(*args, **kwargs):
+            rename(*args, **kwargs)
+            raise KeyboardInterrupt
+        with pilot.locked(self.state) as db:
+            side, target = self.prepare_aae_pairs(db)
+            with patch.object(pilot.os, "rename", interrupt), self.assertRaises(KeyboardInterrupt):
+                pilot.execute(db, self.state, False, confirm)
+        with pilot.locked(self.state) as db:
+            self.assertEqual(pilot.reconcile(db)[1], 1)
+            self.assertTrue(side.exists())
+            with self.assertRaises(ValueError):
+                pilot.prepare(db, self.state, self.roots, 1, True, True, paired=True)
+        with self.assertRaisesRegex(ValueError, "Partially"):
+            pilot.offline_summary(self.state)
+        with pilot.locked(self.state) as db:
+            with patch.object(pilot.os, "rename", interrupt), self.assertRaises(KeyboardInterrupt):
+                pilot.execute(db, self.state, False, confirm)
+            self.assertEqual(pilot.reconcile(db)[1], 2)
+            self.assertTrue(target.exists())
+            with patch.object(pilot.os, "rename", interrupt), self.assertRaises(KeyboardInterrupt):
+                pilot.execute(db, self.state, True, confirm)
+            self.assertEqual(pilot.reconcile(db)[1], 1)
+            self.assertTrue(pilot.execute(db, self.state, True, confirm))
+            self.assertEqual(pilot.reconcile(db)[1], 0)
+            self.assertTrue(side.exists())
+
+    def test_aae_pair_refuses_changed_evidence_and_occupied_destination(self):
+        with pilot.locked(self.state) as db:
+            side, target = self.prepare_aae_pairs(db, None)
+            target.write_bytes(b"occupied")
+            with self.assertRaises((OSError, ValueError)):
+                pilot.execute(db, self.state, False, confirm, per_file=True)
+            self.assertEqual(target.read_bytes(), b"occupied")
+            target.rename(self.roots[1] / "unrelated")
+            side.write_bytes(b"tampered")
+            with self.assertRaises(ValueError):
+                pilot.execute(db, self.state, False, confirm, per_file=True)
+            (self.roots[1] / "IMG_0004.MOV").write_bytes(b"changed clip")
+            with self.assertRaisesRegex(ValueError, "video changed"):
+                pilot.execute(db, self.state, False, confirm, per_file=True)
+            self.assertEqual(pilot.replay(db)[1], 0)
+            self.assertTrue((self.month / "IMG_0001 (1).HEIC").exists())
+
     def test_coordinated_offline(self):
         report, details = self.sidecar_fixture()
         for entry in details[2:4]:

@@ -1,6 +1,6 @@
 # Synology Photos rename pilot
 
-Use this macOS utility on one Mac with the share mounted. It starts with up to ten standalone photos and can prepare follow-up plans for more independent renames. It cannot move media between folders, reunite pairs, associate edits, quarantine files or run a deletion command. The scanner and dashboard remain read-only on the archive.
+Use this macOS utility on one Mac with the share mounted. It starts with up to ten standalone photos and can prepare follow-up plans for more independent renames. The opt-in AAE mode can also relocate a likely edit sidecar alongside its photo. The pilot cannot move photos between folders, reunite Live Photos, quarantine or delete files. The scanner and dashboard remain read-only on the archive.
 
 ## 1. Verify recovery
 
@@ -8,7 +8,7 @@ Confirm that the backup covers both photo roots. Check backup integrity and rest
 
 ## 2. Refresh the inventory and prepare a single-writer pilot
 
-Use this mode only when the Mac pilot is the sole writer. Keep uploads and all other writers paused through verification and rollback. The pilot checks the destination immediately before an ordinary same-folder rename. **Another writer creating a file between the check and the rename could have that file overwritten.** The journal cannot restore an overwritten third-party file.
+Use this mode only when the Mac pilot is the sole writer. Keep uploads and all other writers paused through verification and rollback. The pilot checks the destination immediately before an ordinary rename. **Another writer creating a file between the check and the rename could have that file overwritten.** The journal cannot restore an overwritten third-party file.
 
 Use the original mounted paths with their exact capitalization. These commands refresh the inventory and prepare a private plan without changing any archive files. No share probe, NAS task or SSH session is required for this mode.
 
@@ -151,3 +151,23 @@ The pilot leaves sidecars, likely owners and videos in place. If interrupted, ru
 Run `python3 scripts/photo_pilot.py summary --sidecars` and read `sidecars.coordinated`. Each likely original counts as one pair. The hypothetical destinations are the proposed clean photo name and an `IMG_O####.aae` sibling in the same folder. This naming convention is an assumption for the estimate. Recognition by Apple Photos or Synology Photos remains untested.
 
 The report checks inventory conflicts, sidecar holds, unresolved numbers, explicit references and applicable video rules. Each held pair contributes its first blocking reason. The nested `eligible_before_live_checks` is independent of the standalone count. No plan is created. Timing cannot establish ownership with certainty, and live file identities and destination availability still need checking.
+
+## 10. Pilot one photo and its likely AAE sidecar
+
+Use the existing single-writer inventory and journal. Confirm recovery coverage for both roots and keep all writers paused. Timing is circumstantial. The prefix O name is an organizational choice. A visible photo does not establish that an app recognized the edit.
+
+Prepare one pair without changing the archive. The default for this mode is one pair, preferring a photo without a same-number video.
+
+```sh
+python3 scripts/photo_pilot.py next --aae-pairs --limit 1
+```
+
+Stop if preparation fails. Check both absolute paths and ensure the plan shows the intended photo rename and a sidecar moving from Other into the photo's folder. Run `python3 scripts/photo_pilot.py apply` and review both paths again before entering the approval phrase. Run `python3 scripts/photo_pilot.py status` to verify both operations. Confirm the photo opens in Synology Photos and inspect the sidecar location in Finder.
+
+Test `python3 scripts/photo_pilot.py rollback` and run `status` again. Expect zero of two operations at the proposed names. Both files should be at their original paths. Keep this plan active so the next preparation can reconcile any timestamp changes from rollback.
+
+Each pair uses two sequential renames on the same share. The pilot hashes both files before and after each operation and journals each intent and result separately. It moves the photo first and reverses the sidecar first. The two operations are not atomic. The single-writer overwrite risk applies in both directions.
+
+If interrupted, keep writers paused and run `status`. A partial pair has the photo at its clean name and the edit at its original path. After successful reconciliation, ordinary `apply` resumes a forward batch or `rollback` reverses all completed operations in this plan. Continue interrupted rollbacks with `rollback`. If identity checks fail, preserve the journal and investigate before changing anything.
+
+After validating the pilot, `next --aae-pairs --all` prepares the remaining eligible pairs. Review the private plan before approving. A fresh all-pairs plan supports `apply --per-file` with both members checked together. The offline summary counts one photo per completed pair.

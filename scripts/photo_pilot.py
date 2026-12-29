@@ -1,4 +1,4 @@
-"""Owner-operated macOS pilot. Only independent, same-folder photo renames."""
+"""Owner-operated macOS pilot. Independent photo renames and opt-in AAE pairs."""
 import argparse
 from collections import Counter, defaultdict
 from contextlib import closing, contextmanager, ExitStack
@@ -350,6 +350,12 @@ def progress(label, done, total, started):
         print(f"{label} {done}/{total} · elapsed {duration(elapsed)} · remaining {remaining}", flush=True)
 
 
+def photo_sources(plan, count):
+    step = 2 if plan.get("paired") else 1
+    require(count % step == 0, "Partially moved pair. Check status and finish apply or rollback")
+    return {m["source"] for m in plan["moves"][:count:step]}
+
+
 def completed_sources(db, ancestor, mount, inventory, aae_done=None):
     completed = set()
     while ancestor:
@@ -358,9 +364,10 @@ def completed_sources(db, ancestor, mount, inventory, aae_done=None):
                 and done == len(earlier["moves"]) and not pending, "Invalid earlier plan")
         require(all(sig[:3] == move["sig"][:3] for move, sig in zip(earlier["moves"], sigs)),
                 "Completed file identity differs from the journaled plan")
-        completed.update(m["source"] for m in earlier["moves"])
-        if aae_done is not None and earlier.get("aae_evidence"):
-            aae_done.update(m["source"] for m in earlier["moves"])
+        photos = photo_sources(earlier, done)
+        completed.update(photos)
+        if aae_done is not None and (earlier.get("aae_evidence") or earlier.get("paired")):
+            aae_done.update(photos)
         ancestor = earlier.get("parent")
     return completed
 
@@ -448,7 +455,7 @@ def exclusion_counts(files, roots, eligible, *, sidecar_cases=None):
                 other_folder_camera_number_only=number_only)
 
 
-def coordinated_summary(by_path, cases, leads, edits, references):
+def coordinated_summary(by_path, cases, leads, edits, references, eligible_pairs=None):
     """Model a clean photo name and an IMG_O####.aae sibling. Never prepare moves."""
     owners = {original: source for source, original in leads.items()}
     occupied = {scan.key(path) for path in by_path}
@@ -482,13 +489,15 @@ def coordinated_summary(by_path, cases, leads, edits, references):
             reason = "sidecar_destination_conflict"
         else:
             reason = different_month_result(photo, clips) or "video_month_unknown_or_same"
+        if reason == "eligible" and eligible_pairs is not None:
+            eligible_pairs[photo["path"]] = (edit, clips)
         outcomes[reason] += 1
         groups[group][reason] += 1
     return dict(assessed=len(pairs), eligible_before_live_checks=outcomes["eligible"],
                 held={k: v for k, v in outcomes.items() if k != "eligible"}, by_group=groups)
 
 
-def sidecar_breakdown(files, cases, details, supporting=None):
+def sidecar_breakdown(files, cases, details, supporting=None, eligible_pairs=None):
     """Report likely owners and competing evidence, without proposing any moves."""
     import photo_aae as aae
 
@@ -526,7 +535,7 @@ def sidecar_breakdown(files, cases, details, supporting=None):
                 leads_outside_these_renames=len(owners - {p["path"] for _, p, _ in cases}),
                 outcomes=totals, by_group=groups)
     if supporting is None:
-        result["coordinated"] = coordinated_summary(by_path, cases, leads, edits, references)
+        result["coordinated"] = coordinated_summary(by_path, cases, leads, edits, references, eligible_pairs)
     return result
 
 
@@ -540,9 +549,10 @@ def offline_summary(state, *, exclusions=False, different_months=False, sidecars
         with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True)) as db:
             plan, done, pending, _ = replay(db)
             require(pending is None, "Interrupted operation. Run status first")
-            aae_done = {m["source"] for m in plan["moves"][:done]} if plan.get("aae_evidence") else set()
+            photos = photo_sources(plan, done)
+            aae_done = photos.copy() if plan.get("aae_evidence") or plan.get("paired") else set()
             completed = completed_sources(db, plan.get("parent"), plan["mount"], plan["inventory"], aae_done)
-            completed.update(m["source"] for m in plan["moves"][:done])
+            completed.update(photos)
         report = latest(state)
         require(report.parent.name == plan["inventory"], "Newer scan. Do not mix plan histories")
         data = scan.read_report(report)
@@ -603,8 +613,120 @@ def verify_support(items, roots, device, kind="AAE support"):
         progress(label, n, len(items), started)
 
 
+def pair_target(photo):
+    target = Path(photo["target"])
+    return target.with_name(f"IMG_O{camera(target.stem)}.aae")
+
+
+def pair_positions(plan, base, mobile, other, initial=False):
+    photo, edit = plan["moves"][base:base + 2]
+    device = plan["mount"]["share"][0]
+    source, target = Path(edit["source"]).name, Path(edit["target"]).name
+    number = camera(Path(photo["source"]).stem)
+    names = os.listdir(mobile)
+    moved = target in names
+    if moved:
+        require_absent(other, source)
+    else:
+        require_absent(mobile, target)
+    # Only the exact planned AAE may coexist with the photo in this folder.
+    index = {number: [name for name in names if name != target and number in name
+                      and camera(scan.key(Path(name).stem)) == number]}
+    photo_state = position(mobile, photo, device, initial, index)
+    require(not moved or photo_state[0], "Sidecar moved without photo")
+    sig, digest = file_info(mobile if moved else other, target if moved else source, device)
+    require(sig[:3] == edit["sig"][:3] and (not initial or sig == edit["sig"]),
+            "AAE identity, size or timestamps changed")
+    if initial and not edit.get("sha256"):
+        edit["sha256"] = digest
+    require(digest == edit["sha256"], "AAE bytes changed")
+    return photo_state, (moved, sig)
+
+
+@contextmanager
+def pair_access(plan, base, restored=None):
+    photo, edit = plan["moves"][base:base + 2]
+    source, target = Path(photo["source"]), Path(photo["target"])
+    check_names(source, target)
+    side = Path(edit["source"])
+    hint = scan.aae_camera_hint(side)
+    require(not side.is_absolute() and ".." not in side.parts and hint
+            and hint[1] == scan.key(target.stem) and hint[2] in (hint[1], scan.key(source.stem))
+            and Path(edit["target"]) == pair_target(photo), "Invalid sidecar path or number")
+    mobile, other = verify_mount(plan)
+    device = plan["mount"]["share"][0]
+    with directory(mobile, source.parent.parts, device) as m, directory(other, side.parent.parts, device) as o:
+        require(os.fstat(m).st_ino != os.fstat(o).st_ino, "Expected separate folders")
+        for move, fd in ((photo, m), (edit, o)):
+            folder = os.fstat(fd).st_ino
+            if restored is not None:
+                move["folder"] = folder
+                if move["source"] in restored:
+                    prior, sig = restored[move["source"]]
+                    require(prior["target"] == move["target"] and prior["folder"] == folder
+                            and sig[:3] == move["sig"][:3] and move["sha256"] in (None, prior["sha256"]),
+                            "Restored file differs from inventory")
+                    move.update(sig=sig, sha256=prior["sha256"])
+            require(folder == move["folder"], "Pair folder identity changed")
+        states = pair_positions(plan, base, m, o, initial=restored is not None)
+        yield m, o, states
+
+
+def prepare_pairs(db, state, mount, parent, report, selected, supporting, restored, limit):
+    mobile, other = map(Path, mount["roots"])
+    moves, videos = [], {}
+    for photo in selected:
+        edit, clips = supporting[str(mobile / photo["source"])]
+        moves.extend([photo, dict(source=str(Path(edit["path"]).relative_to(other)),
+                                  target=str(pair_target(photo)), sig=edit["sig"], sha256=edit.get("sha256"))])
+        for clip in clips:
+            videos[clip["path"]] = {k: clip[k] for k in ("root", "path", "sig")}
+    for key in ("source", "target"):
+        require(len({scan.key(m[key]) for m in moves}) == len(moves), "Duplicate pair path")
+    plan = dict(mount=mount, inventory=report.parent.name, parent=parent, mode="single-writer",
+                paired=True, moves=moves, videos=list(videos.values()), nonce=secrets.token_hex(12),
+                all_eligible=limit is None)
+    if videos:
+        verify_support(plan["videos"], (mobile, other), mount["share"][0], "video")
+    started = time.monotonic()
+    progress("Checking pairs", 0, len(selected), started)
+    for i in range(len(selected)):
+        with pair_access(plan, 2*i, restored) as (_, _, states):
+            require(not any(moved for moved, _ in states), "Pair already moved")
+        progress("Checking pairs", i+1, len(selected), started)
+    verify_mount(plan)
+    record(db, "plan", plan=plan, digest=checksum(plan))
+    print(f"Prepared {len(selected)} pairs only. No archive changes.")
+    display(plan, range(len(moves)), False, state)
+
+
+def move_pair_member(db, plan, i, reverse, sigs):
+    base = i - i % 2
+    move = plan["moves"][i]
+    with pair_access(plan, base) as (m, o, states):
+        for j, state in enumerate(states, base):
+            require(state == (j < i + int(reverse), sigs[j]), "Unexpected pair state")
+        a, b = Path(move["source"]).name, Path(move["target"]).name
+        src, dst = (o if i % 2 else m), m
+        if reverse:
+            a, b, src, dst = b, a, dst, src
+        record(db, "intent", index=i, reverse=reverse)
+        require(scan.signature(os.stat(a, dir_fd=src, follow_symlinks=False)) == tuple(sigs[i]),
+                "Source changed before paired rename")
+        require_absent(dst, b)
+        os.rename(a, b, src_dir_fd=src, dst_dir_fd=dst)
+        after = pair_positions(plan, base, m, o)
+        moved, sig = after[i % 2]
+        companion = 1 - i % 2
+        require(moved != reverse and after[companion] == states[companion], "Unexpected pair after rename")
+        record(db, "verified", index=i, moved=moved, sig=sig)
+        sigs[i] = sig
+
+
 def prepare(db, state, roots, limit, single_writer=False, advance=False, different_months=False,
-            aae_elsewhere=False):
+            aae_elsewhere=False, paired=False):
+    require(not paired or (advance and single_writer and not different_months and not aae_elsewhere),
+            "AAE pairs require a separate single-writer follow-up plan")
     require(not aae_elsewhere or (advance and not different_months), "Choose one follow-up mode")
     require(not different_months or advance, "Different-month renames require a follow-up plan")
     mount = identity(roots)
@@ -640,19 +762,23 @@ def prepare(db, state, roots, limit, single_writer=False, advance=False, differe
     maximum = 1000 if advance else 10
     require((advance and limit is None) or (limit is not None and 1 <= limit <= maximum),
             f"Choose between one and {maximum} renames")
-    print("Selecting independent renames from the local inventory.", flush=True)
+    print("Selecting candidates from the local inventory.", flush=True)
     aae_sources = None
-    if aae_elsewhere:
+    if aae_elsewhere or paired:
         import photo_aae as aae
         cases, supporting = [], {}
         exclusion_counts(data["files"], roots, completed, sidecar_cases=cases)
-        sidecar_breakdown(data["files"], cases, aae.saved_details(report), supporting)
+        sidecar_breakdown(data["files"], cases, aae.saved_details(report),
+                          None if paired else supporting, supporting if paired else None)
         aae_sources = {str(Path(path).relative_to(roots[0])) for path in supporting}
     eligible = [m for m in candidates(data, roots, different_months=different_months, aae_sources=aae_sources)
                 if m["source"] not in completed]
     print(f"{len(completed)} previously applied · {len(eligible)} eligible before live checks")
+    if paired:
+        # Prefer a simple first pilot with no same-number video.
+        eligible.sort(key=lambda m: bool(supporting[str(roots[0] / m["source"])][1]))
     selected = eligible[:limit]
-    require(selected, "No further independent renames in this inventory")
+    require(selected, "No further eligible renames in this mode")
     if different_months:
         verify_video_evidence(data["files"], selected, roots, mount["share"][0])
     if aae_elsewhere:
@@ -669,6 +795,8 @@ def prepare(db, state, roots, limit, single_writer=False, advance=False, differe
         require(checked == count, "Previous plan changed")
         if not checked:
             restored = {move["source"]: (move, sig) for move, sig in zip(old["moves"], sigs)}
+    if paired:
+        return prepare_pairs(db, state, mount, parent, report, selected, supporting, restored, limit)
     moves = []
     for field in ("source", "target"):
         require(len({scan.key(m[field]) for m in selected}) == len(selected),
@@ -721,6 +849,10 @@ def replay(db, start=None):
     require(plan.get("mode", "exclusive") in ("single-writer", "exclusive"), "Unknown rename mode")
     require(0 <= plan.get("parent", 0) < start, "Invalid plan history")
     maximum = 1000 if plan.get("parent") else 10
+    if plan.get("paired"):
+        require(plan.get("parent") and plan.get("mode") == "single-writer"
+                and len(plan["moves"]) % 2 == 0, "Invalid pair plan")
+        maximum *= 2
     require(plan["moves"] and (len(plan["moves"]) <= maximum or
             (plan.get("parent") and plan.get("all_eligible") is True)), "Invalid plan size")
     sigs = [move["sig"] for move in plan["moves"]]
@@ -803,6 +935,19 @@ def batch_access(plan):
             verify_mount(plan)
 
 
+def observed_positions(plan):
+    device = plan["mount"]["share"][0]
+    if plan.get("paired"):
+        for i in range(0, len(plan["moves"]), 2):
+            with pair_access(plan, i) as (_, _, states):
+                yield from states
+        return
+    with batch_access(plan) as access:
+        for move in plan["moves"]:
+            fd, index = access(move)
+            yield position(fd, move, device, index=index)
+
+
 def reconcile(db, start=None):
     plan, count, pending, sigs = replay(db, start)
     require(start is None or not pending, "Earlier plan was interrupted")
@@ -810,10 +955,8 @@ def reconcile(db, start=None):
     resolution = None
     started = time.monotonic()
     progress("Verifying", 0, len(sigs), started)
-    with batch_access(plan) as access:
-        for i, move in enumerate(plan["moves"]):
-            fd, index = access(move)
-            moved, sig = position(fd, move, device, index=index)
+    with closing(observed_positions(plan)) as observations:
+        for i, (moved, sig) in enumerate(observations):
             interrupted = pending and i == pending["index"]
             if not interrupted or moved == (i < count):
                 require(moved == (i < count) and sig == sigs[i], "Unexpected change outside journal")
@@ -842,6 +985,8 @@ def previous_plan(db):
 
 
 def display(plan, order, reverse, state):
+    if plan.get("paired"):
+        print("Paired changes. Timing suggests ownership but cannot establish it. Both files will be checked.")
     if plan.get("aae_evidence"):
         print("Photo renames only. AAE timing suggests other owners. Sidecars and likely owners stay in place.")
     if plan.get("different_months"):
@@ -854,6 +999,9 @@ def display(plan, order, reverse, state):
     def line(i):
         move = plan["moves"][i]
         a, b = move["source"], move["target"]
+        if plan.get("paired"):
+            mobile, other = plan["mount"]["roots"]
+            a, b = str(Path(other if i % 2 else mobile) / a), str(Path(mobile) / b)
         if reverse:
             a, b = b, a
         return f"  {a!r} -> {b!r}"
@@ -911,13 +1059,20 @@ def execute(db, state, reverse, ask=approve, *, per_file=False):
     if per_file:
         print("Journal shows 0 moves started in this plan. Each file will be checked before and after rename.")
         print("A later conflict stops the plan and leaves earlier verified renames in place.")
-    print(direction, len(order), "photo renames. Review every path.")
+    print(direction, len(order), "file operations. Review every path.")
+    if plan.get("paired"):
+        safety_label = " AAE PAIRS"
+        if count % 2:
+            print("One pair is partially moved. This operation will finish or reverse it.")
+    else:
+        safety_label = ""
     display(plan, order, reverse, state)
     safety = "WRITERS PAUSED" if reverse else "BACKUP AND RESTORE VERIFIED WRITERS PAUSED"
     if single_writer:
         safety += " SINGLE WRITER"
     if per_file:
         safety += " PER FILE"
+    safety += safety_label
     token = direction + " " + checksum([plan, order, sigs, direction, per_file])[:12] + " " + safety
     if ask(f"Type {token} to confirm, or press Enter to cancel: ") != token:
         print("Cancelled.")
@@ -925,9 +1080,16 @@ def execute(db, state, reverse, ask=approve, *, per_file=False):
     require(validate() == (plan, count, sigs), "Batch changed during approval")
     if not reverse and plan.get("aae_evidence"):
         verify_support(plan["aae_evidence"], verify_mount(plan), plan["mount"]["share"][0])
+    if not reverse and plan.get("paired") and plan["videos"]:
+        verify_support(plan["videos"], verify_mount(plan), plan["mount"]["share"][0], "video")
     record(db, "approval", token=token, order=order, per_file=per_file)
     device = plan["mount"]["share"][0]
     started = time.monotonic()
+    if plan.get("paired"):
+        for n, i in enumerate(order, 1):
+            move_pair_member(db, plan, i, reverse, sigs)
+            progress("Verified", n, len(order), started)
+        return True
     with batch_access(plan) as access:
         for n, i in enumerate(order, 1):
             if (n - 1) % BATCH_SIZE == 0:
@@ -993,10 +1155,10 @@ def main():
             p.add_argument("--limit", default=10, type=int, choices=range(1, 11))
             p.add_argument("--single-writer", action="store_true",
                            help="Use a non-atomic destination check and ordinary rename in both directions")
-    follow = sub.add_parser("next", help="Verify the previous plan and prepare more independent renames")
+    follow = sub.add_parser("next", help="Prepare a follow-up plan from the current inventory")
     size = follow.add_mutually_exclusive_group()
-    size.add_argument("--limit", default=100, type=int, help="Maximum files in this plan (1–1000)")
-    size.add_argument("--all", action="store_true", help="Prepare all remaining eligible standalone renames")
+    size.add_argument("--limit", type=int, help="Maximum photos (1–1000, default 1 for pairs, otherwise 100)")
+    size.add_argument("--all", action="store_true", help="Prepare all eligible photos in the selected mode")
     sub.add_parser("previous", help="Select the preceding plan after reversing the current one")
     summary = sub.add_parser("summary", help="Show remaining rename counts offline without checking the share")
     summary.add_argument("--exclusions", action="store_true", help="Explain skipped rename proposals by cause")
@@ -1005,6 +1167,8 @@ def main():
     for command in (follow, summary):
         group = command.add_mutually_exclusive_group()
         if command is follow:
+            group.add_argument("--aae-pairs", action="store_true",
+                               help="Rename photos and move likely AAE sidecars from Other (limit counts pairs)")
             group.add_argument("--aae-elsewhere", action="store_true",
                                help="Only photos whose same-number AAE timing leads all point elsewhere")
         group.add_argument("--different-months", action="store_true",
@@ -1034,13 +1198,16 @@ def main():
                 prepare(db, state, roots, args.limit, single_writer=args.single_writer)
         elif args.command == "next":
             plan = replay(db)[0]
-            prepare(db, state, verify_mount(plan), None if args.all else args.limit,
+            limit = args.limit if args.limit is not None else (1 if args.aae_pairs else 100)
+            prepare(db, state, verify_mount(plan), None if args.all else limit,
                     single_writer=plan.get("mode") == "single-writer", advance=True,
-                    different_months=args.different_months, aae_elsewhere=args.aae_elsewhere)
+                    different_months=args.different_months, aae_elsewhere=args.aae_elsewhere, paired=args.aae_pairs)
         elif args.command == "previous":
             previous_plan(db)
         elif args.command == "status":
             plan, count, _ = reconcile(db)
+            if plan.get("paired"):
+                print(f"{count // 2} complete pairs, {count % 2} partial pairs.")
             print(f"Verified {count}/{len(plan['moves'])} at proposed names.")
             display(plan, range(len(plan["moves"])), False, state)
         else:
