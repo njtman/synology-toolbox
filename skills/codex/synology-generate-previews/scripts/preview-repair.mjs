@@ -1,3 +1,4 @@
+import { searchQuery } from "./formats.mjs";
 // The controller handles the approved scope and all UI actions. A repair
 // pass stops on the current screen until each attempted item is verified.
 const format = (item) => item.name.match(/\.([^.]+)$/)?.[1].toLowerCase();
@@ -29,7 +30,11 @@ export function createRepairAudit(folder, total, extension = "heic") {
 
 function folderSession(folder, total, extension, marker = null, pass = null) {
   extension = extension.replace(/^\./, "").toLowerCase();
-  if (!folder?.trim() || !Number.isSafeInteger(total) || total < 1 || !/^[a-z0-9]+$/.test(extension)) {
+  const search = total === null && folder?.startsWith("search:" + searchQuery(extension) + "/");
+  const target = item => search && !item.name || format(item) === extension;
+  const identifiable = id => stableId(id) || (search && typeof id === "string" && /^tile:.+/.test(id));
+  let started = false;
+  if (!folder?.trim() || (!search && (!Number.isSafeInteger(total) || total < 1)) || !/^[a-z0-9]+$/.test(extension)) {
     throw new Error("Check the folder breadcrumb, item count and file extension.");
   }
   const seen = new Map();
@@ -49,9 +54,9 @@ function folderSession(folder, total, extension, marker = null, pass = null) {
   }
 
   function classify(item) {
-    if (format(item) !== extension) return "other";
+    if (!target(item)) return "other";
     if (healthy(item)) return "loaded";
-    if (!stableId(item.mediaId) || !failed(item)) return "held";
+    if (!identifiable(item.mediaId) || !failed(item)) return "held";
     return !marker || item.errorTokens.includes(marker) ? "candidate" : "held";
   }
 
@@ -63,7 +68,11 @@ function folderSession(folder, total, extension, marker = null, pass = null) {
 
   function progress() {
     return {
-      repaired: submitted.size - awaitingVerification.size,
+      // Only this controller session sees these submissions. Direct UI work is external.
+      ...(submitted.size ? { controllerSession: {
+        submitted: submitted.size,
+        verified: submitted.size - awaitingVerification.size,
+      } } : {}),
       unverified: awaitingVerification.size,
       skipped: skipped.size,
     };
@@ -73,10 +82,11 @@ function folderSession(folder, total, extension, marker = null, pass = null) {
     check(currentFolder, currentTotal, view);
     if (work()) throw new Error("Resolve the current group before advancing.");
     if (done) throw new Error("Folder already complete.");
-    if (!seen.size && view.scrollTop !== 0) throw new Error("Start at the top of the folder.");
+    if (!started && view.scrollTop !== 0) throw new Error("Start at the top of the folder.");
     for (const item of view.items) {
-      if (!item.name) throw new Error("Missing tile name. Inspect the grid.");
-      const key = stableId(item.mediaId) ? item.mediaId : "unverified:" + item.name;
+      if (search && !identifiable(item.mediaId)) continue;
+      if (!search && !item.name) throw new Error("Missing tile name. Inspect the grid.");
+      const key = identifiable(item.mediaId) ? item.mediaId : "unverified:" + item.name;
       const previous = seen.get(key);
       if (previous && previous.name !== item.name) throw new Error("Media identity changed.");
       if (submitted.has(key) || skipped.has(key)) continue;
@@ -91,7 +101,8 @@ function folderSession(folder, total, extension, marker = null, pass = null) {
       counts[status]++;
       seen.set(key, { name: item.name, status, tokens, top: view.scrollTop });
     }
-    if (seen.size > total) throw new Error("More tiles than the reported folder total.");
+    started = true;
+    if (!search && seen.size > total) throw new Error("More tiles than the reported folder total.");
     if (pass && !view.spinnerVisible) {
       for (const { mediaId } of view.items) {
         if (seen.get(mediaId)?.status === "candidate" && !submitted.has(mediaId) &&
@@ -101,7 +112,7 @@ function folderSession(folder, total, extension, marker = null, pass = null) {
       }
     }
     const bottom = view.scrollTop + view.clientHeight >= view.scrollHeight - 2;
-    const covered = bottom && seen.size === total;
+    const covered = !search && bottom && seen.size === total;
     const targetsSeen = pass?.ids && [...pass.ids].every((id) => seen.has(id));
     done = Boolean(!view.spinnerVisible && !work() && (covered || targetsSeen));
     if (pass) {
@@ -169,6 +180,7 @@ function folderSession(folder, total, extension, marker = null, pass = null) {
   }
 
   return {
+    verifyMs: ["mov", "mp4"].includes(extension) ? 60_000 : 30_000,
     observe,
     work,
     progress,
@@ -186,7 +198,7 @@ function folderSession(folder, total, extension, marker = null, pass = null) {
       check(currentFolder, currentTotal, view);
       return view.spinnerVisible || !view.items.length || view.items.some((item) =>
         (!pass?.ids || pass.ids.has(item.mediaId)) &&
-        (!item.name || (format(item) === extension && !healthy(item) && !item.broken)));
+        ((!search && !item.name) || (target(item) && !healthy(item) && !item.broken)));
     },
     // Keep IDs in the browser session. Only share aggregate counts.
     candidateIds,
@@ -217,7 +229,7 @@ function folderSession(folder, total, extension, marker = null, pass = null) {
     // Match a visible error against working thumbnails of the same format.
     confirmMarker(id, token, ...context) {
       const item = current(id, ...context);
-      if (!item || !failed(item) || !counts.loaded || !token || (marker && marker !== token) ||
+      if (!item || !failed(item) || (!search && !counts.loaded) || !token || (marker && marker !== token) ||
           !seen.get(id).tokens.includes(token) || !item.errorTokens.includes(token)) {
         throw new Error("Cannot confirm a persistent preview error. Do not submit.");
       }

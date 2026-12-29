@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createRepairAudit, createRepairPass } from "../skills/codex/synology-repair-previews/scripts/preview-repair.mjs";
-import { readViewport, readFolderViewport } from "../skills/codex/synology-repair-previews/scripts/read-viewport.mjs";
-import { createGridRunner, scrollStep } from "../skills/codex/synology-repair-previews/scripts/grid-runner.mjs";
+import { createRepairAudit, createRepairPass } from "../skills/codex/synology-generate-previews/scripts/preview-repair.mjs";
+import { readViewport, readFolderViewport } from "../skills/codex/synology-generate-previews/scripts/read-viewport.mjs";
+import { createGridRunner, scrollStep } from "../skills/codex/synology-generate-previews/scripts/grid-runner.mjs";
 import { createScanState, runMicroBatch } from "../skills/codex/synology-generate-previews/scripts/preview-scanner.mjs";
 
 const folder = "sample/2000/01";
@@ -332,7 +332,7 @@ test("repair stops on the first screen and verifies every submission before scro
   const result = await run();
   assert.equal(result.reason, "complete");
   assert.equal(result.summary.seen, 4);
-  assert.equal(result.repaired, 2);
+  assert.equal(result.controllerSession.verified, 2);
   assert.equal(result.unverified, 0);
   assert.equal(scrolls, 1);
   assert.equal(result.positions, 2);
@@ -359,7 +359,7 @@ test("only in-scope IDs can be repaired and items that recover on their own are 
   const result = await run();
   assert.equal(result.reason, "complete");
   assert.equal(result.skipped, 1);
-  assert.equal(result.repaired, 0);
+  assert.equal(result.controllerSession, undefined);
 });
 
 test("a targeted fix stops at the requested item without walking the rest of the folder", async () => {
@@ -378,7 +378,7 @@ test("a targeted fix stops at the requested item without walking the rest of the
   assert.equal(result.reason, "complete");
   assert.equal(result.summary.covered, false);
   assert.equal(result.summary.seen, 2);
-  assert.equal(result.repaired, 1);
+  assert.equal(result.controllerSession.verified, 1);
   assert.equal(result.summary.unresolved, 0);
 });
 
@@ -432,7 +432,7 @@ test("live verification watches a delayed group together without moving the grid
   pass.beginGroup(["1", "3"], ["3", "1"], folder, 4, current());
   const result = await run();
   assert.equal(result.reason, "complete");
-  assert.equal(result.repaired, 2);
+  assert.equal(result.controllerSession.verified, 2);
   assert.equal(result.unverified, 0);
   assert.equal(result.reads, 5); // two original positions plus three group reads
   assert.equal(result.waitMs, 600);
@@ -454,7 +454,7 @@ test("stale or mismatched tiles stay unverified, with no scroll, timeout retry o
   view = grid(fixed, good, { ...good, mediaId: "3", name: "wrong.heic" });
   let result = await run();
   assert.equal(result.reason, "verify");
-  assert.equal(result.repaired, 1);
+  assert.equal(result.controllerSession.verified, 1);
   assert.equal(result.unverified, 1);
   view = grid(fixed, good, { ...extra, broken: false, errorTokens: [] });
   for (let i = 0; i < 4 && result.reason === "verify"; i++) result = await run();
@@ -466,7 +466,7 @@ test("stale or mismatched tiles stay unverified, with no scroll, timeout retry o
   view = grid(fixed, good, { ...good, name: extra.name, mediaId: "3" });
   const late = await run();
   assert.equal(late.reason, "complete");
-  assert.equal(late.repaired, 2);
+  assert.equal(late.controllerSession.verified, 2);
 });
 
 test("a jump while verifying is handled before crediting any loaded thumbnail", async () => {
@@ -485,5 +485,126 @@ test("a jump while verifying is handled before crediting any loaded thumbnail", 
   assert.equal(result.restoreBy, 392);
   assert.equal(result.unverified, 1);
   view.scrollTop += result.restoreBy;
-  assert.equal((await run()).repaired, 1);
+  assert.equal((await run()).controllerSession.verified, 1);
+});
+
+import { createSearchState } from "../skills/codex/synology-generate-previews/scripts/preview-scanner.mjs";
+import { readSearchViewport } from "../skills/codex/synology-generate-previews/scripts/read-viewport.mjs";
+const selectors = {query: ".query", scope: ".space", count: ".count"};
+function results() {
+  const view = {...grid(good, {...good, mediaId:"3"}, {...bad, name:"a.heic.jpg"}),
+    query:".heic", scope:"Personal", totalText:"3 results"};
+  return { view, tab: {playwright:{evaluate: () => structuredClone(view)}} };
+}
+
+test("one search counts repeated names by ID and ignores false extension hits", async () => {
+  const {tab} = results();
+  const state = await createSearchState(tab, selectors);
+  const {summary} = await runMicroBatch(tab, state, {bottomGrowthWaitMs:0});
+  assert.equal(summary.done, true);
+  assert.equal(summary.targetLoaded, 2);
+  assert.equal(summary.otherMedia, 1);
+  const {folder, total, view} = await readSearchViewport(tab, selectors);
+  const repair = createRepairPass(folder, total, {scope:"folder"});
+  assert.equal(repair.observe(folder, total, view).covered, false);
+  assert.equal(repair.work(), null);
+});
+
+test("search stops on scope drift or wrong query", async () => {
+  for (const change of [{scope:"Shared"}, {query:".jpg"}]) {
+    const {tab, view} = results();
+    const state = await createSearchState(tab, selectors);
+    const start = await readSearchViewport(tab, selectors);
+    const repair = createRepairPass(start.folder, start.total, {scope:"folder"});
+    Object.assign(view, change);
+    await assert.rejects(runMicroBatch(tab, state));
+    await assert.rejects(async () => {
+      const next = await readSearchViewport(tab, selectors);
+      repair.observe(next.folder, next.total, next.view);
+    });
+  }
+});
+
+import { createSearchSample } from "../skills/codex/synology-generate-previews/scripts/search-sample.mjs";
+test("read-only sample accepts missing metadata and counts overlapping keys once", () => {
+  const observe = createSearchSample(3);
+  const page = {query:".heic", space:"Personal", scrollTop:0,
+    items:[{tileKey:"a",loaded:true},{tileKey:"b",loaded:true}]};
+  assert.equal(observe(page).sampled, 2);
+  const result = observe({...page, scrollTop:100, items:[page.items[1],{tileKey:"c",broken:true},{tileKey:"d"}]});
+  assert.deepEqual(result,{reason:"limit",sampled:3,filenames:0,mediaIds:0,loaded:2,markers:1,uncertain:0});
+});
+test("read-only sample rejects scope drift, duplicate keys and gaps", () => {
+  const page = {query:".heic", space:"Personal", scrollTop:0,items:[{tileKey:"a"}]};
+  const observe = createSearchSample();
+  observe(page);
+  for (const change of [{space:"Shared"},{items:[...page.items,...page.items]},{items:[{tileKey:"c"}]}])
+    assert.throws(() => observe({...page,scrollTop:100,...change}));
+});
+
+test("repair a visible error without a filename, count or numeric media ID", async () => {
+  const {tab,view} = results();
+  view.totalText = "";
+  view.items = [{...bad, name:"", mediaId:null, tileKey:"visible-item"}];
+  const start = await readSearchViewport(tab,{query:".query",scope:".space"});
+  const pass = createRepairPass(start.folder,null,{scope:"folder"});
+  const args = [start.folder,null,start.view];
+  pass.observe(...args);
+  const [id] = pass.nextGroup();
+  assert.equal(id,"tile:visible-item");
+  pass.confirmMarker(id,marker,...args);
+  pass.beginGroup([id],[id],...args);
+  start.view.items = [{...good,name:"",mediaId:id}];
+  assert.equal(pass.verifyVisible(...args),true);
+});
+
+import { searchQueries } from "../skills/codex/synology-generate-previews/scripts/formats.mjs";
+
+test("default sequential searches and explicit subsets", () => {
+  assert.deepEqual(searchQueries(), [".heic", ".mov", ".mp4"]);
+  assert.deepEqual(searchQueries("MP4"), [".mp4"]);
+  assert.deepEqual(searchQueries([".MOV", "mp4", "mov"]), [".mov", ".mp4"]);
+  assert.throws(() => searchQueries(".heic OR .mov"));
+  assert.throws(() => searchQueries([]));
+});
+
+for (const extension of ["mov", "mp4"]) {
+  test(extension + " isolates its search, skips false hits and verifies a repaired thumbnail", async () => {
+    const {tab, view} = results();
+    const config = {...selectors, extension};
+    view.query = extension === "mp4" ? ".mov" : ".heic";
+    await assert.rejects(readSearchViewport(tab, config));
+    view.query = "." + extension;
+    view.items = [{...bad, name:""}, {...bad, mediaId:"9", name:"other.jpg"}];
+    const {folder, total, view: gridView} = await readSearchViewport(tab, config);
+    const pass = createRepairPass(folder, total, {scope:"folder", extension});
+    assert.equal(pass.verifyMs,60000);
+    const args = [folder,total,gridView];
+    pass.observe(...args);
+    assert.deepEqual(pass.nextGroup(), ["1"]);
+    pass.confirmMarker("1",marker,...args);
+    pass.beginGroup(["1"],["1"],...args);
+    gridView.items[0] = {...fixed,name:""};
+    assert.equal(pass.verifyVisible(...args),true);
+    view.items = [{...good,name:"clip."+extension.toUpperCase()}, {...bad,name:"other.jpg"}];
+    const state = await createSearchState(tab, config);
+    const {summary} = await runMicroBatch(tab,state,{bottomGrowthWaitMs:0});
+    assert.equal(summary.query,view.query);
+    assert.equal(summary.targetLoaded,1);
+    assert.equal(summary.broken,0);
+  });
+}
+
+test("fresh controller sessions cannot turn direct or earlier repairs into a zero total", () => {
+  const first = createRepairPass(folder, 2, {scope:"folder"});
+  const context = [folder, 2, grid(bad, good)];
+  first.observe(...context);
+  first.confirmMarker("1", marker, ...context);
+  first.beginAttempt("1", ["1"], ...context);
+  assert.equal(first.progress().unverified, 1);
+  assert.equal(first.verifyVisible(folder, 2, grid(fixed, good)), true);
+  assert.deepEqual(first.progress().controllerSession, {submitted:1, verified:1});
+  const next = createRepairPass("search:.mov/Personal", null, {scope:"folder", extension:"mov"});
+  assert.equal("repaired" in next.progress(), false);
+  assert.equal("controllerSession" in next.progress(), false);
 });

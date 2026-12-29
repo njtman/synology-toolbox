@@ -51,7 +51,7 @@ export function createGridRunner(session, { read, scroll, now = Date.now, wait =
       const stalled = view.scrollTop <= lastTop;
       if (waitingForRepair || stalled || loading) {
         pendingSince ??= now();
-        const remaining = (stalled && !waitingForRepair ? 3000 : 30_000) - (now() - pendingSince);
+        const remaining = (stalled && !waitingForRepair ? 3000 : waitingForRepair ? (session.verifyMs ?? 30_000) : 30_000) - (now() - pendingSince);
         if (remaining > 0) {
           const ms = Math.min(200 * 2 ** Math.min(4, retry++), 2000, remaining, deadline - now());
           if (ms <= 0) return result(waitingForRepair ? "verify" : "checkpoint");
@@ -73,6 +73,19 @@ export function createGridRunner(session, { read, scroll, now = Date.now, wait =
       }
       resumeTop = null;
       if (summary.done) return result("complete");
+      if (summary.bottom && total === null) {
+        await wait(1500);
+        const fresh = await read();
+        reads++;
+        if (session.isPending(fresh.folder, fresh.total, fresh.view)) return result("checkpoint");
+        if (fresh.view.scrollTop !== view.scrollTop) return result("scroll-stalled");
+        summary = session.observe(fresh.folder, fresh.total, fresh.view);
+        if (session.work()) {
+          resumeTop = fresh.view.scrollTop;
+          return result(session.work());
+        }
+        if (summary.bottom) return result("bottom-observed");
+      }
       if (summary.bottom) return result("incomplete-bottom");
       lastTop = view.scrollTop;
       await scroll(scrollStep(view));

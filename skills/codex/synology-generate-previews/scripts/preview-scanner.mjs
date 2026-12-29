@@ -1,3 +1,5 @@
+import { searchQuery } from "./formats.mjs";
+import { readSearchViewport } from "./read-viewport.mjs";
 const DEFAULTS = Object.freeze({
   scrollPixels: 600,
   maxMoves: 3,
@@ -8,7 +10,7 @@ const DEFAULTS = Object.freeze({
   bottomGrowthWaitMs: 2000,
 });
 
-const TARGET_EXTENSION = /\.(heic|heif|hevc)$/i;
+const TARGET_EXTENSION = /\.(heic|mov|mp4)$/i;
 const BROKEN_CLASS = /image-error|broken|load-fail|failed/;
 
 function delay(ms) {
@@ -77,7 +79,7 @@ export async function readViewport(tab) {
       items.push({
         id,
         name,
-        isTarget: /\.(heic|heif|hevc)$/i.test(name),
+        isTarget: /\.(heic|mov|mp4)$/i.test(name),
         loaded:
           Boolean(image) &&
           image.complete &&
@@ -107,8 +109,7 @@ export function summarize(state) {
   const broken = state.broken.size;
   const targetLoaded = state.targetLoaded.size;
   return {
-    year: state.year,
-    month: state.month,
+    ...(state.search ? { query: state.search.query } : { year: state.year, month: state.month }),
     total: state.total,
     seen: state.seenAll.size,
     targetLoaded,
@@ -119,11 +120,36 @@ export function summarize(state) {
   };
 }
 
+export async function createSearchState(tab, selectors) {
+  const { folder, total, view } = await readSearchViewport(tab, selectors);
+  if (view.scrollTop > 2 || view.spinnerVisible) throw new Error("Start at the top of settled results.");
+  return { ...createScanState(0, 0, 0), total, search: { selectors: {...selectors}, folder, query: searchQuery(selectors.extension) }, names: new Map() };
+}
+
+async function readGrid(tab, state) {
+  if (!state.search) return readViewport(tab);
+  const { folder, total, view } = await readSearchViewport(tab, state.search.selectors);
+  if (folder !== state.search.folder || total !== state.total) throw new Error("Search results changed.");
+  for (const item of view.items) {
+    item.id = item.mediaId;
+    item.isTarget = !item.name || item.name.toLowerCase().endsWith(state.search.query);
+    if (!item.id) continue;
+    if (state.names.has(item.id) && state.names.get(item.id) !== item.name) throw new Error("Media identity changed.");
+    state.names.set(item.id, item.name);
+  }
+
+  return view;
+}
+
 async function scanPosition(tab, state) {
-  const view = await readViewport(tab);
+  const view = await readGrid(tab, state);
+  if (state.search && (view.spinnerVisible || !view.items.length)) {
+    return { view: { ...view, error: "wait-for-search-grid" }, pending: [] };
+  }
   if (view.error) return { view, pending: [] };
 
   for (const item of view.items) {
+    if (state.search && !item.id) continue;
     state.seenAll.add(item.id);
     if (item.isTarget && item.broken) {
       state.targetLoaded.delete(item.id);
@@ -140,8 +166,8 @@ async function scanPosition(tab, state) {
   return { view, pending };
 }
 
-async function scrollBy(tab, pixels, settleMs) {
-  const wrapper = tab.playwright.locator('[data-testid="list-root-wrapper"]');
+async function scrollBy(tab, pixels, settleMs, grid) {
+  const wrapper = tab.playwright.locator(grid || '[data-testid="list-root-wrapper"]');
   await wrapper.evaluate(
     (element, amount) =>
       element.scrollBy({ top: amount, left: 0, behavior: "instant" }),
@@ -153,9 +179,9 @@ async function scrollBy(tab, pixels, settleMs) {
 async function waitForBottomGrowth(tab, state, view, options) {
   let current = view;
   for (let attempt = 0; attempt < options.bottomGrowthChecks; attempt += 1) {
-    if (state.seenAll.size >= state.total) return { view: current, grew: false };
+    if (!state.search && state.seenAll.size >= state.total) return { view: current, grew: false };
     await delay(options.bottomGrowthWaitMs);
-    const next = await readViewport(tab);
+    const next = await readGrid(tab, state);
     if (next.scrollHeight > current.scrollHeight) return { view: next, grew: true };
     current = next;
   }
@@ -184,6 +210,7 @@ export async function runMicroBatch(tab, state, overrides = {}) {
       await delay(options.retryMs);
       waitedMs += options.retryMs;
       position = await scanPosition(tab, state);
+      if (position.view.error) return { events: [{ type: "blocked", reason: position.view.error }], summary: summarize(state) };
     }
 
     if (position.pending.length) {
@@ -208,12 +235,18 @@ export async function runMicroBatch(tab, state, overrides = {}) {
     });
 
     if (atBottom) {
-      if (state.seenAll.size >= state.total) {
+      if (!state.search && state.seenAll.size >= state.total) {
         state.done = true;
         break;
       }
 
       const growth = await waitForBottomGrowth(tab, state, position.view, options);
+      if (state.search && !growth.grew && !growth.view.spinnerVisible && growth.view.items.length) {
+        const last = await scanPosition(tab, state);
+        state.done = !last.view.error && !last.pending.length &&
+          last.view.scrollTop + last.view.clientHeight >= last.view.scrollHeight - 2;
+        break;
+      }
       if (!growth.grew) {
         events.push({
           type: "blocked",
@@ -228,7 +261,9 @@ export async function runMicroBatch(tab, state, overrides = {}) {
     }
 
     if (!atBottom) {
-      await scrollBy(tab, options.scrollPixels, options.settleMs);
+      const pixels = state.search ? Math.floor(position.view.clientHeight - position.view.tileHeight - 8) : options.scrollPixels;
+      if (pixels < 1) throw new Error("Enlarge the grid to show a full row.");
+      await scrollBy(tab, pixels, options.settleMs, state.search?.selectors.grid);
       state.scrolls += 1;
     }
   }
