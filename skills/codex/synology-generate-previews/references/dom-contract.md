@@ -24,7 +24,7 @@ Calculate intersection against the photo-grid viewport, not the browser window. 
 
 ## Identity and totals
 
-Use the numeric suffix from `file-draggable-zone-<id>` as the primary identity. Fall back to the filename only if no ID exists. Track all visible media toward the folder total, but wait only for HEIC, HEIF, and HEVC targets. Report other media separately.
+Use the numeric suffix from `file-draggable-zone-<id>` as the primary identity. Fall back to the filename only if no ID exists. Track all visible media toward the folder total, but wait only for HEIC, MOV, and MP4 targets. Report other media separately.
 
 ## Compatibility failure
 
