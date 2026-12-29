@@ -548,19 +548,16 @@ def saved_details(inventory):
     return json.loads(latest.read_text())
 
 
-def propose_associations(plan, details):
-    by_path = {str(item["path"]): item for item in plan.items}
+def validated_leads(by_path, details):
+    """Check that all sidecars and camera candidates belong to this saved inventory."""
     sidecars = {path for path, item in by_path.items() if item["ext"] == "aae"}
     if (len(details) != len(sidecars) or {d["path"] for d in details} != sidecars
             or any(d["status"] != "parsed" for d in details)):
         raise ValueError("Expected a complete AAE diagnostic for this inventory")
     media = defaultdict(set)
-    reserved = set(plan.occupied)
     for path, item in by_path.items():
         if item["ext"] in scan.PHOTOS | scan.VIDEOS:
             media[scan.COPY.sub("", scan.companion_stem(item))].add(path)
-        if item.get("destination"):
-            reserved.add(scan.key(item["destination"]))
     for entry in details:
         hint = scan.aae_camera_hint(entry["path"])
         if not hint:
@@ -574,7 +571,14 @@ def propose_associations(plan, details):
             if same != row["same_copy"]:
                 raise ValueError("AAE copy evidence differs from this inventory")
 
-    _, leads = evaluate_leads(details)
+    return evaluate_leads(details)[1]
+
+
+def propose_associations(plan, details):
+    by_path = {str(item["path"]): item for item in plan.items}
+    leads = validated_leads(by_path, details)
+    reserved = set(plan.occupied)
+    reserved.update(scan.key(item["destination"]) for item in plan.items if item.get("destination"))
     proposals = defaultdict(list)
     blocked = Counter()
     for source, original in leads.items():

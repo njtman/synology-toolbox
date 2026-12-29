@@ -360,7 +360,7 @@ def completed_sources(db, ancestor, mount, inventory):
     return completed
 
 
-def exclusion_counts(files, roots, eligible):
+def exclusion_counts(files, roots, eligible, *, sidecar_cases=None):
     """Explain the complement of the actual pilot filter without changing eligibility."""
     local = Counter()
     targets = Counter()
@@ -419,6 +419,8 @@ def exclusion_counts(files, roots, eligible):
         if not reasons and (clips or edits):
             if edits:
                 kind = "video_and_sidecar" if clips else "sidecar_only"
+                if sidecar_cases is not None:
+                    sidecar_cases.append((kind, item, clips))
             else:
                 month = scan.capture_month(item["tags"])
                 months = {scan.capture_month(clip["tags"]) for clip in clips}
@@ -441,7 +443,43 @@ def exclusion_counts(files, roots, eligible):
                 other_folder_camera_number_only=number_only)
 
 
-def offline_summary(state, *, exclusions=False, different_months=False):
+def sidecar_breakdown(files, cases, details):
+    """Report likely owners and competing evidence, without proposing any moves."""
+    import photo_aae as aae
+
+    by_path = {item["path"]: item for item in files}
+    leads = aae.validated_leads(by_path, details)
+    owners = set(leads.values())
+    references = {ref["path"] for entry in details for ref in entry.get("candidates", [])}
+    edits = defaultdict(list)
+    for item in files:
+        if item["ext"] in scan.SIDECARS:
+            edits[camera(scan.companion_stem(item))].append(item["path"])
+    totals = Counter()
+    groups = defaultdict(Counter)
+    for group, photo, clips in cases:
+        path = photo["path"]
+        related = edits[camera(Path(path).stem)]
+        if path in owners:
+            reason = "likely_original"
+        elif path in references:
+            reason = "explicit_reference"
+        elif any(by_path[p]["ext"] != "aae" or not scan.aae_camera_hint(p) for p in related):
+            reason = "unsupported_sidecar"
+        elif any(p not in leads for p in related):
+            reason = "unresolved_sidecar_for_number"
+        elif clips and different_month_result(photo, clips) != "eligible":
+            reason = "video_still_requires_review"
+        else:
+            reason = "timing_leads_point_elsewhere"
+        totals[reason] += 1
+        groups[group][reason] += 1
+    return dict(rename_proposals=len(cases), timing_leads=len(leads),
+                leads_outside_these_renames=len(owners - {p["path"] for _, p, _ in cases}),
+                outcomes=totals, by_group=groups)
+
+
+def offline_summary(state, *, exclusions=False, different_months=False, sidecars=False):
     require(state.is_dir(), "No local scan state")
     scan.check_state(state)
     journal = state / "pilot.sqlite"
@@ -473,11 +511,16 @@ def offline_summary(state, *, exclusions=False, different_months=False):
             result["different_months"] = dict(assessed=sum(outcomes.values()),
                 previously_applied=len(extra & completed), remaining=len(extra - completed),
                 held={reason: n for reason, n in outcomes.items() if reason != "eligible"})
-        if exclusions:
-            details = exclusion_counts(data["files"], roots, eligible)
+        if exclusions or sidecars:
+            cases = [] if sidecars else None
+            details = exclusion_counts(data["files"], roots, eligible, sidecar_cases=cases)
             require(sum(details["primary"].values()) == result["outside_standalone_filter"],
                     "Exclusion counts disagree with inventory")
-            result["exclusions"] = details
+            if exclusions:
+                result["exclusions"] = details
+            if sidecars:
+                import photo_aae as aae
+                result["sidecars"] = sidecar_breakdown(data["files"], cases, aae.saved_details(report))
         return result
 
 
@@ -875,6 +918,8 @@ def main():
     sub.add_parser("previous", help="Select the preceding plan after reversing the current one")
     summary = sub.add_parser("summary", help="Show remaining rename counts offline without checking the share")
     summary.add_argument("--exclusions", action="store_true", help="Explain skipped rename proposals by cause")
+    summary.add_argument("--sidecars", action="store_true",
+                         help="Cross-check blocked camera numbers with saved AAE timing leads offline")
     for command in (follow, summary):
         command.add_argument("--different-months", action="store_true",
                              help="Check photos excluded only by same-number videos in different months")
@@ -891,7 +936,7 @@ def main():
     os.umask(0o077)
     state = Path.home() / "Library/Application Support/SynologyPhotoScan"
     if args.command == "summary":
-        print(json.dumps(offline_summary(state, exclusions=args.exclusions,
+        print(json.dumps(offline_summary(state, exclusions=args.exclusions, sidecars=args.sidecars,
                                          different_months=args.different_months), indent=2))
         return
     with locked(state) as db:

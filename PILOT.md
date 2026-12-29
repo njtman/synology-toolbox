@@ -116,6 +116,12 @@ Preparation checks the matching videos' saved file signatures, checks the select
 
 After reviewing the plan, use `caffeinate -i python3 scripts/photo_pilot.py apply --per-file` for a fresh single-writer all-files plan. The earlier approval does not carry forward. Only photos in this group are renamed. No videos or sidecars move. Standard status, interruption recovery and separate rollback still apply.
 
+## 7. Compare remaining sidecar exclusions offline
+
+Run `python3 scripts/photo_pilot.py summary --sidecars` after saving an AAE diagnostic for this inventory. The command checks the diagnostic against the inventory and reports aggregate counts for photos held solely by matching sidecar numbers or by sidecar and video numbers together. Each photo has one outcome. An unresolved sidecar keeps the entire camera number under consideration. For other photos, the report also checks whether a video would still block the rename under the different-month rules.
+
+`timing_leads_point_elsewhere` means that every recognized same-number sidecar has an unopposed timing lead to another file and the photo passed any applicable video check. The evidence is circumstantial. This option never changes eligibility or prepares a plan.
+
 ## If interrupted
 
 Keep the private journal at `~/Library/Application Support/SynologyPhotoScan/pilot.sqlite` and any SQLite companion files. Do not edit, relocate or delete them. Keep writers paused. Restore connectivity to the original mount and run status first. The tool stops on changed mount identity, changed files, an occupied reverse destination, two copies or neither path present. Stop for manual reconciliation if any check fails. Do not create a new plan to bypass a failed check.

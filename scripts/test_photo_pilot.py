@@ -665,6 +665,51 @@ with patch.object(pilot.scan, 'check_state'), patch.object(pilot.scan, 'check_sh
             with self.assertRaises(ValueError):
                 pilot.check_names(Path(path), Path(path.replace(" (1)", "")))
 
+    def test_offline_sidecar_breakdown(self):
+        from test_photo_associations import evidence
+        rows = self.data["files"]
+        details = []
+        for n in range(1, 6):
+            photo = rows[n]
+            edit = dict(path=str(self.roots[1] / f"IMG_{n:04} (1)O.aae"),
+                        root=1, ext="aae", action="review", tags={})
+            owner = dict(photo, path=photo["path"].replace("2022/08", "2015/04"),
+                         action="keep", destination=None)
+            rows.extend([edit, owner])
+            media = [photo, owner]
+            if n in (3, 4):
+                media.append(self.add_video(n, None if n == 3 else "2019:02:12 12:00:00"))
+            entry = evidence(edit, *media)
+            for i, row in enumerate(entry["camera_candidates"]):
+                row["raw_seconds"] = 18000 if i == (0 if n == 1 else 1) else 999999
+                if n == 5:
+                    row["basis"] = "missing_edit"
+                    entry["edit_time_status"] = "absent"
+            details.append(entry)
+        self.data["summary"]["files"] = len(rows)
+        self.report.write_text(json.dumps(self.data))
+        folder = self.report.parent / "aae-test"
+        folder.mkdir()
+        report = folder / "aae-private.json"
+        report.write_text(json.dumps(details))
+        with pilot.locked(self.state) as db:
+            self.start(db, 1)
+        with patch.object(pilot.scan, "check_share", side_effect=AssertionError), \
+                patch.object(pilot, "directory", side_effect=AssertionError):
+            before = pilot.offline_summary(self.state)
+            result = pilot.offline_summary(self.state, sidecars=True)
+            counts = result.pop("sidecars")
+            self.assertEqual(result, before)
+            self.assertEqual(counts["rename_proposals"], 5)
+            self.assertEqual(counts["leads_outside_these_renames"], 3)
+            self.assertEqual(counts["outcomes"], {"likely_original": 1, "timing_leads_point_elsewhere": 2,
+                "video_still_requires_review": 1, "unresolved_sidecar_for_number": 1})
+            self.assertNotIn("IMG_", json.dumps(counts))
+            self.assertEqual(report.read_text(), json.dumps(details))
+            report.write_text(json.dumps(details[:-1]))
+            with self.assertRaisesRegex(ValueError, "complete AAE"):
+                pilot.offline_summary(self.state, sidecars=True)
+
     def test_pilot_exclusions(self):
         rows = self.data["files"]
         rows[0]["verified"] = True
