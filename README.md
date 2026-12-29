@@ -123,6 +123,8 @@ python3 scripts/photo_aae.py \
   --other "/Volumes/Example/Photos/Other"
 ```
 
+Add `--formats` to the mounted command above for a read-only count of adjustment format identifiers by filename pattern and versions by format. This rereads only inventoried AAE files, prints aggregate JSON and leaves saved reports unchanged. Only identifiers matching the `com.apple.` pattern and numeric versions are shown verbatim. Other values are grouped. Check that all sidecars parsed before comparing counts. A format shared across naming patterns cannot establish the meaning of the letter O or identify an original.
+
 The diagnostic compares explicit filename and identifier hints in XML or binary property lists and embedded plist or JSON against the saved inventory. It never opens referenced media. It decodes one gzip or zlib stream up to 8 MiB and flags several other compression signatures without extracting them. A parsed sidecar may still contain an opaque payload.
 
 The separate `timing` section covers parsed camera sidecars with the four supported O patterns. It compares edit times with saved capture metadata across both roots. Each unknown time zone gets a 14-hour margin in either direction. Missing dates and overlapping time ranges keep candidates in consideration. The comparison assumes reliable clocks.
