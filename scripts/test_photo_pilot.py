@@ -672,7 +672,7 @@ with patch.object(pilot.scan, 'check_state'), patch.object(pilot.scan, 'check_sh
         for n in range(1, 6):
             photo = rows[n]
             edit = dict(path=str(self.roots[1] / f"IMG_{n:04} (1)O.aae"),
-                        root=1, ext="aae", action="review", tags={})
+                        root=1, ext="aae", action="review", reasons=["preserve edit sidecar"], tags={})
             owner = dict(photo, path=photo["path"].replace("2022/08", "2015/04"),
                          action="keep", destination=None)
             for item in (edit, owner):
@@ -698,6 +698,46 @@ with patch.object(pilot.scan, 'check_state'), patch.object(pilot.scan, 'check_sh
         report = folder / "aae-private.json"
         report.write_text(json.dumps(details))
         return report, details
+
+    def test_coordinated_offline(self):
+        report, details = self.sidecar_fixture()
+        for entry in details[2:4]:
+            rows = entry["camera_candidates"]
+            rows[0]["raw_seconds"], rows[1]["raw_seconds"] = 18000, 999999
+        report.write_text(json.dumps(details))
+        with pilot.locked(self.state) as db:
+            self.start(db, 1)
+        with patch.object(pilot, "directory", side_effect=AssertionError), \
+                patch.object(pilot.scan, "check_share", side_effect=AssertionError):
+            result = pilot.offline_summary(self.state, sidecars=True)
+        counts = result["sidecars"]["coordinated"]
+        self.assertEqual(counts["assessed"], 3)
+        self.assertEqual(counts["eligible_before_live_checks"], 2)
+        self.assertEqual(counts["held"], {"video_month_unknown_or_same": 1})
+        self.assertEqual(counts["by_group"]["video_and_sidecar"]["eligible"], 1)
+        self.assertNotIn("IMG_", json.dumps(counts))
+
+    def test_coordinated_holds(self):
+        _, details = self.sidecar_fixture()
+        items = {i["path"]: i for i in self.data["files"]}
+        photo = self.data["files"][1]
+        source = details[0]["path"]
+        cases = [("sidecar_only", photo, [])]
+        edits = {"0001": [source]}
+        def assess():
+            return pilot.coordinated_summary(items, cases, {source: photo["path"]}, edits, set())
+        self.assertEqual(assess()["eligible_before_live_checks"], 1)
+        edits["0001"].append("unresolved")
+        self.assertEqual(assess()["held"], {"unresolved_sidecar_for_number": 1})
+        edits["0001"].pop()
+        conflict = str(self.month / "img_o0001.AAE")
+        items["another"] = {"destination": conflict}
+        self.assertEqual(assess()["held"], {"sidecar_destination_conflict": 1})
+        items[conflict] = {}
+        del items["another"]
+        self.assertEqual(assess()["held"], {"sidecar_destination_conflict": 1})
+        items[source]["verified"] = True
+        self.assertEqual(assess()["held"], {"sidecar_hold": 1})
 
     def test_aae_elsewhere_apply_and_rollback(self):
         report, details = self.sidecar_fixture()

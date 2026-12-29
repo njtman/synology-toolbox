@@ -448,6 +448,46 @@ def exclusion_counts(files, roots, eligible, *, sidecar_cases=None):
                 other_folder_camera_number_only=number_only)
 
 
+def coordinated_summary(by_path, cases, leads, edits, references):
+    """Model a clean photo name and an IMG_O####.aae sibling. Never prepare moves."""
+    owners = {original: source for source, original in leads.items()}
+    occupied = {scan.key(path) for path in by_path}
+    reserved = {scan.key(i["destination"]) for i in by_path.values() if i.get("destination")}
+    pairs = []
+    targets = Counter()
+    for group, photo, clips in cases:
+        if photo["path"] not in owners:
+            continue
+        edit = by_path[owners[photo["path"]]]
+        number = camera(Path(photo["path"]).stem)
+        target = scan.key(Path(photo["destination"]).with_name(f"IMG_O{number}.aae"))
+        targets[target] += 1
+        pairs.append((group, photo, clips, edit, number, target))
+
+    outcomes = Counter()
+    groups = defaultdict(Counter)
+    for group, photo, clips, edit, number, target in pairs:
+        if (edit["root"] != 1 or edit["action"] != "review"
+                or edit.get("reasons") != ["preserve edit sidecar"]
+                or any(edit.get(k) for k in ("verified", "retained", "related", "partner",
+                                             "association", "destination"))):
+            reason = "sidecar_hold"
+        elif any(path not in leads for path in edits[number]):
+            reason = "unresolved_sidecar_for_number"
+        elif scan.key(photo["path"]) in references or scan.key(photo["destination"]) in references:
+            reason = "explicit_reference"
+        elif scan.key(photo["destination"]) in occupied:
+            reason = "photo_destination_occupied"
+        elif target in occupied or target in reserved or targets[target] > 1:
+            reason = "sidecar_destination_conflict"
+        else:
+            reason = different_month_result(photo, clips) or "video_month_unknown_or_same"
+        outcomes[reason] += 1
+        groups[group][reason] += 1
+    return dict(assessed=len(pairs), eligible_before_live_checks=outcomes["eligible"],
+                held={k: v for k, v in outcomes.items() if k != "eligible"}, by_group=groups)
+
+
 def sidecar_breakdown(files, cases, details, supporting=None):
     """Report likely owners and competing evidence, without proposing any moves."""
     import photo_aae as aae
@@ -482,9 +522,12 @@ def sidecar_breakdown(files, cases, details, supporting=None):
                                     | {clip["path"] for clip in clips})
         totals[reason] += 1
         groups[group][reason] += 1
-    return dict(rename_proposals=len(cases), timing_leads=len(leads),
+    result = dict(rename_proposals=len(cases), timing_leads=len(leads),
                 leads_outside_these_renames=len(owners - {p["path"] for _, p, _ in cases}),
                 outcomes=totals, by_group=groups)
+    if supporting is None:
+        result["coordinated"] = coordinated_summary(by_path, cases, leads, edits, references)
+    return result
 
 
 def offline_summary(state, *, exclusions=False, different_months=False, sidecars=False):

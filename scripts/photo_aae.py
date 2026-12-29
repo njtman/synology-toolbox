@@ -364,6 +364,7 @@ def format_summary(items, roots, device, verify, *, progress=False):
     identifiers = Counter()
     patterns = defaultdict(Counter)
     versions = defaultdict(Counter)
+    pattern_versions = defaultdict(lambda: defaultdict(Counter))
     for item, raw, outcome in sidecar_reads(items, roots, device, verify, progress):
         if raw is None:
             status[outcome] += 1
@@ -390,10 +391,13 @@ def format_summary(items, roots, device, verify, *, progress=False):
                 r"[0-9]{1,8}(?:[.][0-9]{1,8}){0,3}", str(version)):
             version = "other"
         identifiers[identifier] += 1
-        patterns[filename_pattern(item)][identifier] += 1
+        pattern = filename_pattern(item)
+        patterns[pattern][identifier] += 1
+        pattern_versions[pattern][identifier][str(version)] += 1
         versions[identifier][str(version)] += 1
     return dict(sidecars=sum(status.values()), status=status, formats=identifiers,
-                by_filename_pattern=patterns, versions_by_format=versions)
+                by_filename_pattern=patterns, versions_by_format=versions,
+                versions_by_filename_pattern=pattern_versions)
 
 
 def diagnose(items, roots, device, verify, *, progress=False):

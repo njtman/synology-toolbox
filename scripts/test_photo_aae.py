@@ -44,6 +44,7 @@ class AAETests(unittest.TestCase):
         fields = dict(adjustmentFormatIdentifier="com.apple.example",
                       adjustmentFormatVersion="1.2", adjustmentData=b"private payload")
         self.add_sidecar("IMG_O0851.aae", plistlib.dumps(fields))
+        fields["adjustmentFormatVersion"] = "1.10"
         self.add_sidecar("IMG_0852 (2)O.aae", plistlib.dumps(fields, fmt=plistlib.FMT_BINARY))
         self.add_sidecar("private.aae", plistlib.dumps(dict(
             adjustmentFormatIdentifier="private.jpg", adjustmentFormatVersion="private")))
@@ -57,7 +58,10 @@ class AAETests(unittest.TestCase):
         self.assertEqual(result["formats"], {"com.apple.example": 2, "missing": 1, "other_or_unrecognized": 1})
         for pattern in ("prefix_O", "copy_before_O"):
             self.assertEqual(result["by_filename_pattern"][pattern], {"com.apple.example": 1})
-        self.assertEqual(result["versions_by_format"]["com.apple.example"], {"1.2": 2})
+        self.assertEqual(result["versions_by_format"]["com.apple.example"], {"1.2": 1, "1.10": 1})
+        cross = result["versions_by_filename_pattern"]
+        self.assertEqual(cross["prefix_O"]["com.apple.example"], {"1.2": 1})
+        self.assertEqual(cross["copy_before_O"]["com.apple.example"], {"1.10": 1})
         self.assertNotIn("private", json.dumps(result))
 
     def test_demo_stays_local(self):

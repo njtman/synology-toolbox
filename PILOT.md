@@ -145,3 +145,9 @@ caffeinate -i python3 scripts/photo_pilot.py apply --per-file
 ```
 
 The pilot leaves sidecars, likely owners and videos in place. If interrupted, run `python3 scripts/photo_pilot.py status` before retrying and follow the recovery steps above. After completion, `python3 scripts/photo_pilot.py summary --sidecars` reports remaining cases offline.
+
+## 9. Estimate coordinated photo and AAE changes offline
+
+Run `python3 scripts/photo_pilot.py summary --sidecars` and read `sidecars.coordinated`. Each likely original counts as one pair. The hypothetical destinations are the proposed clean photo name and an `IMG_O####.aae` sibling in the same folder. This naming convention is an assumption for the estimate. Recognition by Apple Photos or Synology Photos remains untested.
+
+The report checks inventory conflicts, sidecar holds, unresolved numbers, explicit references and applicable video rules. Each held pair contributes its first blocking reason. The nested `eligible_before_live_checks` is independent of the standalone count. No plan is created. Timing cannot establish ownership with certainty, and live file identities and destination availability still need checking.
