@@ -1,4 +1,4 @@
-"""Owner-operated macOS pilot. Photo renames, AAE pairs and standalone video moves."""
+"""Owner-operated macOS pilot for photo renames, AAE pairs, video moves and Live Photos."""
 import argparse
 from collections import Counter, defaultdict
 from contextlib import closing, contextmanager, ExitStack
@@ -376,6 +376,10 @@ def progress(label, done, total, started):
 
 
 def photo_sources(plan, count):
+    if plan.get("live_photos"):
+        require(not count or plan["moves"][count-1]["member"] == "movie",
+                "Partial Live Photo. Check status and finish apply or rollback")
+        return set()
     if plan.get("video_moves"):
         return set()
     step = 2 if plan.get("paired") else 1
@@ -387,7 +391,9 @@ def record_locations(plan, done, locations):
     """Project the completed journal prefix into the original inventory."""
     mobile, other = map(Path, plan["mount"]["roots"])
     for i, move in enumerate(plan["moves"][:done]):
-        root = other if plan.get("video_moves") or (plan.get("paired") and i % 2) else mobile
+        from_other = (plan.get("video_moves") or (plan.get("paired") and i % 2)
+                      or move.get("member") == "movie")
+        root = other if from_other else mobile
         locations[str(root / move["source"])] = str(mobile / move["target"])
 
 
@@ -669,8 +675,8 @@ def video_move_preview(files, roots, locations, choices=None):
                 passed_offline=passed, passed_names=names, passed_bytes=size, largest_passed_bytes=largest)
 
 
-def live_photo_preview(files, roots, locations):
-    """Assess MOV-only reunification at the existing still's exact basename."""
+def live_photo_preview(files, roots, locations, choices=None):
+    """Clean both names together or keep the still's existing stem."""
     mobile, other = roots
     matches, _ = scan.identify_pairs(files)
     stills = {group[1]["path"]: group[0] for kind, group in matches if kind == "split_between_roots"}
@@ -685,7 +691,9 @@ def live_photo_preview(files, roots, locations):
             neighbors[scan.key(path.parent), stem] += 1
 
     holds, names, extensions = Counter(), Counter(), Counter()
-    size = numbered = 0
+    proposals = []
+    claims, cleanup = Counter(), Counter()
+    size = numbered = applied = 0
     for movie in files:
         if movie["action"] != "reunite":
             continue
@@ -696,6 +704,10 @@ def live_photo_preview(files, roots, locations):
             continue
         still, clip = Path(photo["path"]), Path(movie["path"])
         target = still.with_suffix(clip.suffix)
+        clean = still.with_name(scan.COPY.sub("", still.stem) + still.suffix)
+        # Keep the result independent of batch size, even after one competing
+        # pair has already been reunited under its numbered name.
+        claims[scan.key(clean.parent), scan.key(clean.stem)] += 1
         months = {scan.capture_month(i["tags"]) for i in (photo, movie)} - {None}
         if (photo["root"] != 0 or movie["root"] != 1 or not still.is_relative_to(mobile)
                 or not clip.is_relative_to(other) or ".." in still.parts + clip.parts
@@ -706,6 +718,9 @@ def live_photo_preview(files, roots, locations):
         elif photo["action"] != "keep" or any(i.get(k) for i in (photo, movie)
                 for k in ("reasons", "verified", "retained", "related", "association")):
             holds["linked_or_held"] += 1
+        elif (movie["path"] in locations and
+              locations[movie["path"]] == str(Path(locations.get(photo["path"], still)).with_suffix(clip.suffix))):
+            applied += 1
         elif photo["path"] in locations or movie["path"] in locations:
             holds["already_relocated"] += 1
         elif not months or months != {scan.folder_month(still.parent.relative_to(mobile).parts)}:
@@ -715,12 +730,30 @@ def live_photo_preview(files, roots, locations):
         elif any(neighbors[scan.key(p.parent), scan.key(p.stem)] != 1 for p in (still, clip)):
             holds["additional_same_stem_file"] += 1
         else:
-            names["unchanged" if clip.name == target.name else "match_still_name"] += 1
-            extensions[photo["ext"]] += 1
-            numbered += bool(scan.COPY.search(still.stem))
-            size += movie["size"]
+            proposals.append((photo, movie, still, clip, clean))
+    projected = {(scan.key(Path(i["destination"]).parent), scan.key(Path(i["destination"]).stem))
+                 for i in files if i.get("destination")}
+    for photo, movie, still, clip, clean in proposals:
+        stem = scan.key(clean.parent), scan.key(clean.stem)
+        if clean == still:
+            cleanup["already_clean"] += 1
+        elif (neighbors[stem] or claims[stem] > 1 or stem in projected
+              or any(occupied[scan.key(path)] or reserved[scan.key(path)]
+                     for path in (clean, clean.with_suffix(clip.suffix)))):
+            cleanup["preserve_suffix"] += 1
+            clean = still
+            numbered += 1
+        else:
+            cleanup["remove_suffix"] += 1
+        target = clean.with_suffix(clip.suffix)
+        if choices is not None:
+            choices.append((photo, movie, clean, target))
+        names["unchanged" if clip.name == target.name else "match_still_name"] += 1
+        extensions[photo["ext"]] += 1
+        size += movie["size"]
     passed = sum(names.values())
-    return dict(assessed=passed + sum(holds.values()), passed_offline=passed, held=holds,
+    return dict(previously_applied=applied, assessed=passed + sum(holds.values()),
+                passed_offline=passed, held=holds, cleanup=cleanup,
                 passed_movie_names=names, numbered_stills_preserved=numbered,
                 passed_still_formats=extensions, passed_movie_bytes=size)
 
@@ -822,12 +855,152 @@ def verify_support(items, roots, device, kind="AAE support"):
         progress(label, n, len(items), started)
 
 
+def live_bases(plan):
+    base = 0
+    while base < len(plan["moves"]):
+        yield base
+        base += 1 if plan["moves"][base].get("anchor") else 2
+
+
+def live_members(plan, base):
+    moves = plan["moves"]
+    first = moves[base]
+    if first.get("anchor"):
+        still, movie = first["anchor"], first
+    else:
+        require(base+1 < len(moves), "Missing Live Photo movie")
+        still, movie = first, moves[base+1]
+    src, dst = Path(still["source"]), Path(still["target"])
+    clip, target = Path(movie["source"]), Path(movie["target"])
+    require(still["member"] == "still" and movie["member"] == "movie"
+            and not src.is_absolute() and not clip.is_absolute()
+            and ".." not in src.parts + clip.parts and scan.folder_month(src.parent.parts)
+            and src.suffix.lower()[1:] in scan.PHOTOS and clip.suffix.lower() == ".mov"
+            and scan.key(scan.COPY.sub("", src.stem)) == scan.key(scan.COPY.sub("", clip.stem))
+            and dst == (src if first.get("anchor") else src.with_name(scan.COPY.sub("", src.stem) + src.suffix))
+            and (src == dst) == bool(first.get("anchor")) and target == dst.with_suffix(clip.suffix),
+            "Invalid Live Photo paths")
+    return still, movie
+
+
+def live_positions(plan, base, mobile, other, initial):
+    still, movie = live_members(plan, base)
+    src, dst = Path(still["source"]), Path(still["target"])
+    clip, target = Path(movie["source"]), Path(movie["target"])
+    device = plan["mount"]["share"][0]
+    names = set(os.listdir(mobile))
+    stems = {scan.key(src.stem), scan.key(dst.stem)}
+    for name in names - {src.name, dst.name, target.name}:
+        ext = Path(name).suffix.lower()[1:]
+        if ext in scan.PHOTOS | scan.VIDEOS | scan.SIDECARS:
+            require(scan.companion_stem(dict(path=name, ext=ext)) not in stems,
+                    "Additional Live Photo companion in destination")
+    renamed = dst.name in names
+    if src != dst:
+        require_absent(mobile, src.name if renamed else dst.name)
+    moved = target.name in names
+    require(not moved or renamed, "MOV moved before still rename")
+    require_absent(other if moved else mobile, clip.name if moved else target.name)
+    states = []
+    for member, flag, fd, name in ((still, renamed, mobile, dst.name if renamed else src.name),
+                                    (movie, moved, mobile if moved else other, target.name if moved else clip.name)):
+        sig, digest = file_info(fd, name, device)
+        require(sig[:3] == member["sig"][:3] and (not initial or sig == member["sig"]),
+                "Live Photo identity, size or timestamp changed")
+        if initial and not member.get("sha256"):
+            member["sha256"] = digest
+        require(digest == member["sha256"], "Live Photo bytes changed")
+        if member is still and src == dst:
+            require(sig == member["sig"], "Stationary still changed")
+        states.append((flag, sig))
+    return states
+
+
+def live_identifier(tags):
+    values = {str(v).strip().casefold() for k, v in tags.items()
+              if k.split(":")[-1] == "ContentIdentifier" and v and str(v).strip()}
+    require(len(values) == 1, "Missing or ambiguous Live Photo identifier")
+    return values.pop()
+
+
+def check_live_sources(plan):
+    # List each source folder once. A second member with the same stem blocks the pair.
+    device = plan["mount"]["share"][0]
+    other = verify_mount(plan)[1]
+    listings = {}
+    for base in live_bases(plan):
+        _, movie = live_members(plan, base)
+        clip = Path(movie["source"])
+        if clip.parent not in listings:
+            with directory(other, clip.parent.parts, device) as fd:
+                entries = defaultdict(set)
+                for name in os.listdir(fd):
+                    ext = Path(name).suffix.lower()[1:]
+                    if ext in scan.PHOTOS | scan.VIDEOS | scan.SIDECARS:
+                        entries[scan.companion_stem(dict(path=name, ext=ext))].add(name)
+                listings[clip.parent] = entries
+        require(not (listings[clip.parent][scan.key(clip.stem)] - {clip.name}),
+                "Additional Live Photo companion in source")
+
+
+def prepare_live(db, state, mount, parent, report, data, locations, limit, restored):
+    mobile, other = map(Path, mount["roots"])
+    require(data["summary"]["complete"] and not data["summary"].get("offline")
+            and not data["summary"]["errors"] and len(data["files"]) == data["summary"]["files"],
+            "Expected complete original inventory")
+    choices = []
+    live_photo_preview(data["files"], (mobile, other), locations, choices)
+    require(choices, "No eligible Live Photos")
+    choices.sort(key=lambda row: (str(row[2]) == row[0]["path"], row[1]["size"], row[1]["path"]))
+    print(f"{len(choices)} eligible Live Photos before live checks", flush=True)
+    selected = choices[:limit]
+    moves = []
+    plan = dict(live_photos=True, mount=mount, inventory=report.parent.name, parent=parent,
+                mode="single-writer", moves=moves, nonce=secrets.token_hex(12), all_eligible=limit is None)
+    started = time.monotonic()
+    progress("Checking Live Photos", 0, len(selected), started)
+    for n, (photo, movie, dst, target) in enumerate(selected, 1):
+        src, clip = Path(photo["path"]), Path(movie["path"])
+        if src != dst:
+            with directory(mobile, src.parent.relative_to(mobile).parts, mount["share"][0]) as fd:
+                if any(scan.key(Path(name).stem) == scan.key(dst.stem) for name in os.listdir(fd)):
+                    dst, target = src, src.with_suffix(clip.suffix)
+        still = dict(member="still", source=str(src.relative_to(mobile)), target=str(dst.relative_to(mobile)),
+                     sig=photo["sig"], sha256=photo.get("sha256"))
+        mov = dict(member="movie", source=str(clip.relative_to(other)), target=str(target.relative_to(mobile)),
+                   sig=movie["sig"], sha256=movie.get("sha256"))
+        base = len(moves)
+        if src == dst:
+            mov["anchor"] = still
+        else:
+            moves.append(still)
+        moves.append(mov)
+        with pair_access(plan, base, restored) as (m, o, states):
+            require(states[0][0] == (src == dst) and not states[1][0], "Pair already moved")
+            metadata = scan.metadata([photo, movie])
+            expected = live_identifier(photo["tags"])
+            for path, fd, (_, sig) in zip((src, clip), (m, o), states):
+                require(live_identifier(metadata[str(path)]) == expected,
+                        "Live Photo identifier differs from inventory")
+                require(scan.signature(os.stat(path.name, dir_fd=fd, follow_symlinks=False)) == tuple(sig),
+                        "Live Photo changed during metadata read")
+        progress("Checking Live Photos", n, len(selected), started)
+    for field in ("source", "target"):
+        require(len({scan.key(m[field]) for m in moves}) == len(moves), "Duplicate Live Photo path")
+    check_live_sources(plan)
+    record(db, "plan", plan=plan, digest=checksum(plan))
+    print(f"Prepared {len(selected)} Live Photos. No archive changes.")
+    display(plan, range(len(moves)), False, state)
+
+
 def pair_target(photo):
     target = Path(photo["target"])
     return target.with_name(f"IMG_O{camera(target.stem)}.aae")
 
 
 def pair_positions(plan, base, mobile, other, initial=False):
+    if plan.get("live_photos"):
+        return live_positions(plan, base, mobile, other, initial)
     photo, edit = plan["moves"][base:base + 2]
     device = plan["mount"]["share"][0]
     source, target = Path(edit["source"]).name, Path(edit["target"]).name
@@ -854,14 +1027,18 @@ def pair_positions(plan, base, mobile, other, initial=False):
 
 @contextmanager
 def pair_access(plan, base, restored=None):
-    photo, edit = plan["moves"][base:base + 2]
-    source, target = Path(photo["source"]), Path(photo["target"])
-    check_names(source, target)
-    side = Path(edit["source"])
-    hint = scan.aae_camera_hint(side)
-    require(not side.is_absolute() and ".." not in side.parts and hint
-            and hint[1] == scan.key(target.stem) and hint[2] in (hint[1], scan.key(source.stem))
-            and Path(edit["target"]) == pair_target(photo), "Invalid sidecar path or number")
+    if plan.get("live_photos"):
+        photo, edit = live_members(plan, base)
+        source, side = Path(photo["source"]), Path(edit["source"])
+    else:
+        photo, edit = plan["moves"][base:base + 2]
+        source, target = Path(photo["source"]), Path(photo["target"])
+        check_names(source, target)
+        side = Path(edit["source"])
+        hint = scan.aae_camera_hint(side)
+        require(not side.is_absolute() and ".." not in side.parts and hint
+                and hint[1] == scan.key(target.stem) and hint[2] in (hint[1], scan.key(source.stem))
+                and Path(edit["target"]) == pair_target(photo), "Invalid sidecar path or number")
     mobile, other = verify_mount(plan)
     device = plan["mount"]["share"][0]
     with directory(mobile, source.parent.parts, device) as m, directory(other, side.parent.parts, device) as o:
@@ -910,13 +1087,15 @@ def prepare_pairs(db, state, mount, parent, report, selected, supporting, restor
 
 
 def move_pair_member(db, plan, i, reverse, sigs):
-    base = i - i % 2
     move = plan["moves"][i]
+    live = plan.get("live_photos")
+    member = int(move["member"] == "movie") if live else i % 2
+    base = i if move.get("anchor") else i - member
     with pair_access(plan, base) as (m, o, states):
-        for j, state in enumerate(states, base):
+        for j, state in enumerate(states[1:] if move.get("anchor") else states, base):
             require(state == (j < i + int(reverse), sigs[j]), "Unexpected pair state")
         a, b = Path(move["source"]).name, Path(move["target"]).name
-        src, dst = (o if i % 2 else m), m
+        src, dst = (o if member else m), m
         if reverse:
             a, b, src, dst = b, a, dst, src
         record(db, "intent", index=i, reverse=reverse)
@@ -925,8 +1104,8 @@ def move_pair_member(db, plan, i, reverse, sigs):
         require_absent(dst, b)
         os.rename(a, b, src_dir_fd=src, dst_dir_fd=dst)
         after = pair_positions(plan, base, m, o)
-        moved, sig = after[i % 2]
-        companion = 1 - i % 2
+        moved, sig = after[member]
+        companion = 1 - member
         require(moved != reverse and after[companion] == states[companion], "Unexpected pair after rename")
         record(db, "verified", index=i, moved=moved, sig=sig)
         sigs[i] = sig
@@ -1082,7 +1261,10 @@ def execute_videos(db, plan, order, reverse, sigs):
 
 
 def prepare(db, state, roots, limit, single_writer=False, advance=False, different_months=False,
-            aae_elsewhere=False, paired=False, separated_clocks=False, video_moves=False):
+            aae_elsewhere=False, paired=False, separated_clocks=False, video_moves=False, live_photos=False):
+    require(not live_photos or (advance and single_writer and not
+            (video_moves or paired or separated_clocks or different_months or aae_elsewhere)),
+            "Live Photos require a separate single-writer follow-up plan")
     require(not video_moves or (advance and single_writer and not
             (paired or separated_clocks or different_months or aae_elsewhere)),
             "Video moves require a separate single-writer follow-up plan")
@@ -1115,7 +1297,7 @@ def prepare(db, state, roots, limit, single_writer=False, advance=False, differe
     report = latest(state)
     if advance:
         require(report.parent.name == old["inventory"], "New inventory. Do not mix plan histories")
-        locations = {} if video_moves else None
+        locations = {} if video_moves or live_photos else None
         completed = completed_sources(db, parent, mount, old["inventory"], locations=locations)
         # A rollback still needs live signatures before reusing restored files.
         reuse_completed = single_writer and count == len(old["moves"])
@@ -1127,6 +1309,11 @@ def prepare(db, state, roots, limit, single_writer=False, advance=False, differe
     require((advance and limit is None) or (limit is not None and 1 <= limit <= maximum),
             f"Choose between one and {maximum} renames")
     print("Selecting candidates from the local inventory.", flush=True)
+    if live_photos:
+        restored = {}
+        if old.get("live_photos") and not count:
+            restored = {m["source"]: (m, sig) for m, sig in zip(old["moves"], replay(db)[3])}
+        return prepare_live(db, state, mount, parent, report, data, locations, limit, restored)
     if video_moves:
         restored = {}
         if old.get("video_moves") and not count:
@@ -1221,6 +1408,12 @@ def replay(db, start=None):
     require(plan.get("mode", "exclusive") in ("single-writer", "exclusive"), "Unknown rename mode")
     require(0 <= plan.get("parent", 0) < start, "Invalid plan history")
     maximum = 1000 if plan.get("parent") else 10
+    if plan.get("live_photos"):
+        require(plan.get("parent") and plan.get("mode") == "single-writer"
+                and not plan.get("paired") and not plan.get("video_moves"), "Invalid Live Photo plan")
+        maximum *= 2
+        for base in live_bases(plan):
+            live_members(plan, base)
     if plan.get("video_moves"):
         require(plan.get("parent") and plan.get("mode") == "single-writer" and not plan.get("paired"),
                 "Invalid video plan")
@@ -1318,6 +1511,11 @@ def batch_access(plan):
 
 
 def observed_positions(plan):
+    if plan.get("live_photos"):
+        for base in live_bases(plan):
+            with pair_access(plan, base) as (_, _, states):
+                yield from states[1:] if plan["moves"][base].get("anchor") else states
+        return
     if plan.get("video_moves"):
         hashed = [i for i, m in enumerate(plan["moves"]) if m.get("sha256")]
         tick = video_progress(plan["moves"], hashed, 1)
@@ -1374,6 +1572,9 @@ def previous_plan(db):
 
 
 def display(plan, order, reverse, state):
+    if plan.get("live_photos"):
+        print("Live Photos. SHA-256 verification covers both the still and MOV.")
+        print("A still with no listed rename stays in place. A pair can be interrupted between operations.")
     if plan.get("video_moves"):
         size = sum(plan["moves"][i]["sig"][1] for i in order)
         print(f"Standalone video moves · {len(order)} videos · {size:,} bytes. SHA-256 before and after each move.")
@@ -1393,7 +1594,11 @@ def display(plan, order, reverse, state):
     def line(i):
         move = plan["moves"][i]
         a, b = move["source"], move["target"]
-        if plan.get("video_moves"):
+        if plan.get("live_photos"):
+            mobile, other = plan["mount"]["roots"]
+            root = other if move["member"] == "movie" else mobile
+            a, b = str(Path(root) / a), str(Path(mobile) / b)
+        elif plan.get("video_moves"):
             mobile, other = plan["mount"]["roots"]
             a, b = str(Path(other) / a), str(Path(mobile) / b)
         elif plan.get("paired"):
@@ -1468,6 +1673,8 @@ def execute(db, state, reverse, ask=approve, *, per_file=False):
         safety_label = " VIDEO MOVES"
         if not per_file:
             print("Files are checked individually. A later failure leaves earlier verified moves in place.")
+    elif plan.get("live_photos"):
+        safety_label = " LIVE PHOTOS"
     elif plan.get("paired"):
         safety_label = " AAE PAIRS"
         if count % 2:
@@ -1486,6 +1693,8 @@ def execute(db, state, reverse, ask=approve, *, per_file=False):
         print("Cancelled.")
         return False
     require(validate() == (plan, count, sigs), "Batch changed during approval")
+    if not reverse and plan.get("live_photos"):
+        check_live_sources(plan)
     if not reverse and plan.get("aae_evidence"):
         verify_support(plan["aae_evidence"], verify_mount(plan), plan["mount"]["share"][0])
     if not reverse and plan.get("separated_clocks"):
@@ -1497,7 +1706,7 @@ def execute(db, state, reverse, ask=approve, *, per_file=False):
         return execute_videos(db, plan, order, reverse, sigs)
     device = plan["mount"]["share"][0]
     started = time.monotonic()
-    if plan.get("paired"):
+    if plan.get("paired") or plan.get("live_photos"):
         for n, i in enumerate(order, 1):
             move_pair_member(db, plan, i, reverse, sigs)
             progress("Verified", n, len(order), started)
@@ -1583,6 +1792,8 @@ def main():
     for command in (follow, summary):
         group = command.add_mutually_exclusive_group()
         if command is follow:
+            group.add_argument("--live-photos", action="store_true",
+                               help="Reunite Live Photos and clean both names when free (limit counts pairs)")
             group.add_argument("--video-moves", action="store_true",
                                help="Move standalone videos from Other into existing capture-month folders")
             group.add_argument("--aae-pairs", action="store_true",
@@ -1620,12 +1831,12 @@ def main():
                 prepare(db, state, roots, args.limit, single_writer=args.single_writer)
         elif args.command == "next":
             plan = replay(db)[0]
-            limit = args.limit if args.limit is not None else (1 if args.aae_pairs or args.video_moves else 100)
+            limit = args.limit if args.limit is not None else (1 if args.aae_pairs or args.video_moves or args.live_photos else 100)
             prepare(db, state, verify_mount(plan), None if args.all else limit,
                     single_writer=plan.get("mode") == "single-writer", advance=True,
                     different_months=args.different_months, aae_elsewhere=args.aae_elsewhere,
                     paired=args.aae_pairs, separated_clocks=args.separated_clocks,
-                    video_moves=args.video_moves)
+                    video_moves=args.video_moves, live_photos=args.live_photos)
         elif args.command == "previous":
             previous_plan(db)
         elif args.command == "status":
@@ -1633,6 +1844,10 @@ def main():
             if plan.get("video_moves"):
                 hashed = sum(bool(m.get("sha256")) for m in plan["moves"])
                 print(f"SHA-256 checked for {hashed} videos. Remaining unstarted files checked by metadata.")
+            if plan.get("live_photos"):
+                complete = sum(m["member"] == "movie" for m in plan["moves"][:count])
+                partial = int(bool(count) and plan["moves"][count-1]["member"] == "still")
+                print(f"Live Photos complete {complete}, partial {partial}")
             if plan.get("paired"):
                 print(f"{count // 2} complete pairs, {count % 2} partial pairs.")
             print(f"Verified {count}/{len(plan['moves'])} at proposed names.")

@@ -1,6 +1,6 @@
 # Synology Photos rename pilot
 
-Use this macOS utility on one Mac with the share mounted. It starts with up to ten standalone photos and can prepare follow-up plans for more independent renames. The opt-in AAE mode can also relocate a likely edit sidecar alongside its photo. The pilot cannot move photos between folders, reunite Live Photos, quarantine or delete files. The scanner and dashboard remain read-only on the archive.
+Use this macOS utility on one Mac with the share mounted. It starts with up to ten standalone photos and can prepare follow-up plans for more independent renames. The opt-in AAE mode can also relocate a likely edit sidecar alongside its photo. Separate modes can move standalone videos and reunite Live Photos. The pilot cannot move still photos between folders, quarantine or delete files. The scanner and dashboard remain read-only on the archive.
 
 ## 1. Verify recovery
 
@@ -228,4 +228,21 @@ A failure leaves earlier verified moves in place. Keep the journal, run `status`
 
 Run `python3 scripts/photo_pilot.py summary --live-photos` and inspect `live_photos`. This reads the original inventory and journal, including later standalone video moves. It checks only existing reunification proposals. Each must have a unique still and MOV with a shared content identifier, reciprocal partner records and a compatible capture month. The preview flags conflicting paths and additional files sharing the same stem in either folder.
 
-The proposed MOV takes the existing still's exact stem, including any numbered suffix. The still stays in place. `numbered_stills_preserved` overlaps the movie name counts. Each held pair has one primary reason. The preview does not access the share, prepare a plan, or test playback in Synology Photos.
+Read `live_photos.cleanup` for the estimated numbers of pairs already clean, able to drop the numbered suffix, or retaining it. The preview reserves both clean names together. Existing companions, projected conflicts and competing pairs keep the original numbered stem. A held pair stays untouched. The MOV always takes the final still's stem. `previously_applied` counts completed Live Photos separately from standalone photo renames and video moves. Each held pair has one primary reason. The preview does not access the share, prepare a plan, or test playback in Synology Photos.
+
+## 15. Reunite one Live Photo and clean both filenames
+
+Confirm the recovery copy and restore, keep writers paused, and keep the original mount and journal in place. This single-writer operation has the overwrite risk described in section 2. ExifTool must be available. Start with one pair, preferably one needing both operations.
+
+```sh
+python3 scripts/photo_pilot.py summary --live-photos
+python3 scripts/photo_pilot.py next --live-photos --limit 1
+```
+
+Preparation checks both current content identifiers against the inventory, hashes both files and checks both folders. For a numbered pair, review the proposed still rename and MOV relocation. If a clean name is taken at preparation, the still stays put and only the MOV moves, keeping the still's numbered stem. A conflict after preparation stops execution. Stop if preparation fails.
+
+Run `python3 scripts/photo_pilot.py apply` only after checking the plan and the LIVE PHOTOS confirmation phrase. Then run `python3 scripts/photo_pilot.py status`. Expect one complete pair and zero partial pairs. Two operations means the still was renamed and the movie moved. One means the movie moved beside an unchanged still. Check that Synology Photos displays a single playable Live Photo after indexing. A successful filesystem check alone cannot confirm playback.
+
+Test `python3 scripts/photo_pilot.py rollback` and `python3 scripts/photo_pilot.py status`. Check for zero complete and zero partial pairs and both original paths restored. Leave the reversed pilot selected for the next preparation. The next batch can use `next --live-photos --limit 10`. The limit counts pairs. For a fresh `--all` plan, review the private path list and use `apply --per-file` to check each pair at execution time.
+
+The still rename and MOV relocation are separate journaled operations. Rollback returns the MOV first. If interrupted, run `status` and stop on any failed reconciliation. After a successful status check, use ordinary `apply` to finish forward work or `rollback` to reverse the completed portion of this plan. Finish an interrupted rollback with `rollback`.
