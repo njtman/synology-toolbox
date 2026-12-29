@@ -177,3 +177,19 @@ Each pair uses two sequential renames on the same share. The pilot hashes both f
 If interrupted, keep writers paused and run `status`. A partial pair has the photo at its clean name and the edit at its original path. After successful reconciliation, ordinary `apply` resumes a forward batch or `rollback` reverses all completed operations in this plan. Continue interrupted rollbacks with `rollback`. If identity checks fail, preserve the journal and investigate before changing anything.
 
 After validating the pilot, `next --aae-pairs --all` prepares the remaining eligible pairs. Review the private plan before approving. A fresh all-pairs plan supports `apply --per-file` with both members checked together. The offline summary counts one photo per completed pair.
+
+## 11. Rename photos with well-separated video timestamps
+
+Preview the opt-in group with `python3 scripts/photo_pilot.py summary --separated-clocks`. Read `separated_clocks.remaining` for the count before live checks. This uses the saved inventory and journal.
+
+At least one same-number video must have an uncertain capture month. Any known same-month video, same-number sidecar, unusable clock, photo identifier, Live Photo marker checked by the pilot, or video projected into the photo's folder blocks selection. Every recognized photo and video clock comparison must exceed 28 hours and five seconds. The pilot checks individual dates even when an earlier tag already raised a timezone ambiguity. Widely separated timestamps suggest unrelated files but inaccurate device clocks can mislead this test. All other standalone safeguards still apply.
+
+With recovery verified and writers paused, prepare the batch using the existing inventory.
+
+```sh
+caffeinate -i python3 scripts/photo_pilot.py next --separated-clocks --all
+```
+
+Review the private list. Only same-folder photo renames should appear. The pilot checks supporting video signatures at preparation and again after approval. No video is moved or assigned a date. In single-writer mode another writer can still overwrite or create a destination during a rename.
+
+For a successfully prepared, unstarted single-writer batch, use `caffeinate -i python3 scripts/photo_pilot.py apply --per-file`. Check the offline counts again after completion. If interrupted, run `python3 scripts/photo_pilot.py status` before deciding whether to resume with ordinary `apply` or reverse this plan with `rollback`.

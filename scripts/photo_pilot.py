@@ -208,7 +208,25 @@ def different_month_result(photo, clips):
     return video_clock_checks(photo, clips)
 
 
-def candidates(data, roots, *, different_months=False, outcomes=None, aae_sources=None):
+def separated_clock_result(photo, clips):
+    """Only the unknown-month bucket, never a known same-month companion."""
+    month = scan.capture_month(photo["tags"])
+    months = {scan.capture_month(clip["tags"]) for clip in clips}
+    if not month or None not in months or month in months:
+        return None
+    # assess_month stops at the first uncertainty. A boundary can mask a later
+    # invalid date, including a syntactically valid but implausible future year.
+    for clip in clips:
+        for tag, value in clip["tags"].items():
+            if scan.assess_month({tag: value})[1] == "invalid_date":
+                return "unusable_clock"
+    return video_clock_checks(photo, clips)
+
+
+def candidates(data, roots, *, different_months=False, outcomes=None, aae_sources=None,
+               separated_clocks=False):
+    require(not separated_clocks or (not different_months and aae_sources is None),
+            "Choose one video or sidecar mode")
     files = data["files"]
     require(data["summary"]["files"] == len(files) and not data["summary"].get("offline")
             and not data["summary"]["errors"], "Expected complete original scan")
@@ -242,7 +260,7 @@ def candidates(data, roots, *, different_months=False, outcomes=None, aae_source
         if aae_sources is not None:
             if number not in sidecars or str(source) not in aae_sources:
                 continue
-        elif number in sidecars or bool(clips) != different_months:
+        elif number in sidecars or bool(clips) != (different_months or separated_clocks):
             continue
         target = Path(item["destination"]).relative_to(roots[0])
         try:
@@ -252,8 +270,9 @@ def candidates(data, roots, *, different_months=False, outcomes=None, aae_source
         if (targets[scan.key(item["destination"])] != 1 or not scan.capture_time(item, original_only=True)
                 or scan.capture_month(item["tags"]) != scan.folder_month(source.parent.parts)):
             continue
-        if different_months or aae_sources is not None:
-            outcome = different_month_result(item, clips)
+        if different_months or separated_clocks or aae_sources is not None:
+            check = separated_clock_result if separated_clocks else different_month_result
+            outcome = check(item, clips)
             if outcome and outcomes is not None:
                 outcomes[outcome] += 1
             if outcome != "eligible":
@@ -391,7 +410,7 @@ def video_exclusions(files, cases):
                 count += 1
         causes[next(iter(reasons)) if len(reasons) == 1 else "mixed_causes"] += 1
         multiplicity["one" if count == 1 else "multiple"] += 1
-        result = video_clock_checks(photo, clips)
+        result = separated_clock_result(photo, clips)
         clock_results["all_clocks_separated" if result == "eligible" else result] += 1
     other = [item for item in files if item["root"] == 1 and item["ext"] in scan.VIDEOS]
     return dict(photo_proposals=len(cases), distinct_unknown_videos=len(unknown),
@@ -571,7 +590,8 @@ def sidecar_breakdown(files, cases, details, supporting=None, eligible_pairs=Non
     return result
 
 
-def offline_summary(state, *, exclusions=False, different_months=False, sidecars=False):
+def offline_summary(state, *, exclusions=False, different_months=False, sidecars=False,
+                    separated_clocks=False):
     require(state.is_dir(), "No local scan state")
     scan.check_state(state)
     journal = state / "pilot.sqlite"
@@ -599,6 +619,11 @@ def offline_summary(state, *, exclusions=False, different_months=False, sidecars
         # Replay approved AAE batches independently of later diagnostic reports.
         if aae_done:
             eligible.update(m["source"] for m in candidates(data, roots, aae_sources=aae_done))
+        if separated_clocks or completed - eligible:
+            clock_counts = Counter()
+            clock_sources = {m["source"] for m in candidates(
+                data, roots, separated_clocks=True, outcomes=clock_counts)}
+            eligible.update(clock_sources if separated_clocks else clock_sources & completed)
         require(completed <= eligible, "Journal disagrees with saved candidates")
         total = sum(item["action"] == "rename" for item in data["files"])
         result = dict(offline=True, original_rename_proposals=total, previously_applied=len(completed),
@@ -608,6 +633,10 @@ def offline_summary(state, *, exclusions=False, different_months=False, sidecars
             result["different_months"] = dict(assessed=sum(outcomes.values()),
                 previously_applied=len(extra & completed), remaining=len(extra - completed),
                 held={reason: n for reason, n in outcomes.items() if reason != "eligible"})
+        if separated_clocks:
+            result["separated_clocks"] = dict(assessed=sum(clock_counts.values()),
+                previously_applied=len(clock_sources & completed), remaining=len(clock_sources - completed),
+                held={reason: n for reason, n in clock_counts.items() if reason != "eligible"})
         if exclusions or sidecars:
             cases = [] if sidecars else None
             video_cases = [] if exclusions else None
@@ -627,9 +656,11 @@ def offline_summary(state, *, exclusions=False, different_months=False, sidecars
 def verify_video_evidence(files, selected, roots, device):
     """Check the identity of each supporting video once, without streaming its contents."""
     numbers = {camera(Path(move["source"]).stem) for move in selected}
-    clips = [item for item in files if item["ext"] in scan.VIDEOS
+    clips = [{k: item[k] for k in ("root", "path", "sig")} for item in files if item["ext"] in scan.VIDEOS
              and camera(scan.companion_stem(item)) in numbers]
+    require(clips, "Missing supporting videos")
     verify_support(clips, roots, device, "video")
+    return clips
 
 
 def verify_support(items, roots, device, kind="AAE support"):
@@ -759,7 +790,9 @@ def move_pair_member(db, plan, i, reverse, sigs):
 
 
 def prepare(db, state, roots, limit, single_writer=False, advance=False, different_months=False,
-            aae_elsewhere=False, paired=False):
+            aae_elsewhere=False, paired=False, separated_clocks=False):
+    require(not separated_clocks or (advance and not (different_months or paired or aae_elsewhere)),
+            "Separated clocks require a separate follow-up plan")
     require(not paired or (advance and single_writer and not different_months and not aae_elsewhere),
             "AAE pairs require a separate single-writer follow-up plan")
     require(not aae_elsewhere or (advance and not different_months), "Choose one follow-up mode")
@@ -806,7 +839,8 @@ def prepare(db, state, roots, limit, single_writer=False, advance=False, differe
         sidecar_breakdown(data["files"], cases, aae.saved_details(report),
                           None if paired else supporting, supporting if paired else None)
         aae_sources = {str(Path(path).relative_to(roots[0])) for path in supporting}
-    eligible = [m for m in candidates(data, roots, different_months=different_months, aae_sources=aae_sources)
+    eligible = [m for m in candidates(data, roots, different_months=different_months,
+                                      aae_sources=aae_sources, separated_clocks=separated_clocks)
                 if m["source"] not in completed]
     print(f"{len(completed)} previously applied · {len(eligible)} eligible before live checks")
     if paired:
@@ -814,8 +848,8 @@ def prepare(db, state, roots, limit, single_writer=False, advance=False, differe
         eligible.sort(key=lambda m: bool(supporting[str(roots[0] / m["source"])][1]))
     selected = eligible[:limit]
     require(selected, "No further eligible renames in this mode")
-    if different_months:
-        verify_video_evidence(data["files"], selected, roots, mount["share"][0])
+    if different_months or separated_clocks:
+        videos = verify_video_evidence(data["files"], selected, roots, mount["share"][0])
     if aae_elsewhere:
         paths = set().union(*(supporting[str(roots[0] / m["source"])] for m in selected))
         evidence = [{k: item[k] for k in ("root", "path", "sig")}
@@ -863,6 +897,8 @@ def prepare(db, state, roots, limit, single_writer=False, advance=False, differe
         plan["parent"] = parent
     if different_months:
         plan["different_months"] = True
+    if separated_clocks:
+        plan.update(separated_clocks=True, videos=videos)
     if aae_elsewhere:
         plan["aae_evidence"] = evidence
     if limit is None:
@@ -1026,6 +1062,8 @@ def display(plan, order, reverse, state):
         print("Photo renames only. AAE timing suggests other owners. Sidecars and likely owners stay in place.")
     if plan.get("different_months"):
         print("Photo renames only. Same-number videos have separate capture months in the saved scan.")
+    if plan.get("separated_clocks"):
+        print("Photo renames only. Video months remain uncertain. Recorded clocks differ by over 28h 5s.")
     if plan.get("mode") == "single-writer":
         print("Single-writer mode. A file created between the final check and rename could be overwritten.")
     else:
@@ -1115,7 +1153,9 @@ def execute(db, state, reverse, ask=approve, *, per_file=False):
     require(validate() == (plan, count, sigs), "Batch changed during approval")
     if not reverse and plan.get("aae_evidence"):
         verify_support(plan["aae_evidence"], verify_mount(plan), plan["mount"]["share"][0])
-    if not reverse and plan.get("paired") and plan["videos"]:
+    if not reverse and plan.get("separated_clocks"):
+        require(plan.get("videos"), "Missing supporting videos")
+    if not reverse and (plan.get("paired") or plan.get("separated_clocks")) and plan["videos"]:
         verify_support(plan["videos"], verify_mount(plan), plan["mount"]["share"][0], "video")
     record(db, "approval", token=token, order=order, per_file=per_file)
     device = plan["mount"]["share"][0]
@@ -1206,6 +1246,8 @@ def main():
                                help="Rename photos and move likely AAE sidecars from Other (limit counts pairs)")
             group.add_argument("--aae-elsewhere", action="store_true",
                                help="Only photos whose same-number AAE timing leads all point elsewhere")
+        group.add_argument("--separated-clocks", action="store_true",
+                           help="Only photos with unknown-month videos and all clocks over 28h 5s apart")
         group.add_argument("--different-months", action="store_true",
                              help="Check photos excluded only by same-number videos in different months")
     apply = sub.add_parser("apply")
@@ -1222,7 +1264,8 @@ def main():
     state = Path.home() / "Library/Application Support/SynologyPhotoScan"
     if args.command == "summary":
         print(json.dumps(offline_summary(state, exclusions=args.exclusions, sidecars=args.sidecars,
-                                         different_months=args.different_months), indent=2))
+                                         different_months=args.different_months,
+                                         separated_clocks=args.separated_clocks), indent=2))
         return
     with locked(state) as db:
         if args.command in ("probe", "prepare"):
@@ -1236,7 +1279,8 @@ def main():
             limit = args.limit if args.limit is not None else (1 if args.aae_pairs else 100)
             prepare(db, state, verify_mount(plan), None if args.all else limit,
                     single_writer=plan.get("mode") == "single-writer", advance=True,
-                    different_months=args.different_months, aae_elsewhere=args.aae_elsewhere, paired=args.aae_pairs)
+                    different_months=args.different_months, aae_elsewhere=args.aae_elsewhere,
+                    paired=args.aae_pairs, separated_clocks=args.separated_clocks)
         elif args.command == "previous":
             previous_plan(db)
         elif args.command == "status":

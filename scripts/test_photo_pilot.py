@@ -85,6 +85,69 @@ class PilotTests(unittest.TestCase):
         self.assertEqual([Path(m["source"]).name for m in extra],
                          ["IMG_0000 (1).HEIC", "IMG_0006 (1).HEIC"])
 
+    def test_separated_clocks_scope_and_holds(self):
+        rows = self.data["files"]
+        for i in range(10):
+            clip = self.add_video(i)
+            clip["tags"] = {"QuickTime:CreateDate": "2022:08:01 00:00:00"}
+        self.add_video(1, "2022:08:30 12:00:00", " (2)")
+        self.add_video(2, None, " (2)")
+        rows[3]["tags"]["Apple:ContentIdentifier"] = "hold"
+        rows[4]["verified"] = True
+        rows[5]["tags"]["ExifIFD:DateTimeOriginal"] = "2022:08:02 04:00:05"
+        rows[18]["destination"] = str(self.month / "IMG_0006.mov")
+        rows[19]["tags"]["Keys:CreationDate"] = "2999:01:10 12:00:00"
+        rows[21]["tags"] = {"Keys:CreationDate": "2019:03:14 12:00:00",
+                            "QuickTime:CreateDate": "2019:04:02 12:00:00"}
+        self.add_video(10)
+        rows.append(dict(path=str(self.roots[1] / "IMG_O0008.aae"), ext="aae", root=1, action="review"))
+        self.data["summary"]["files"] = len(rows)
+        def selected():
+            return [Path(m["source"]).name for m in pilot.candidates(
+                self.data, self.roots, separated_clocks=True)]
+        self.assertEqual(selected(), ["IMG_0000 (1).HEIC", "IMG_0009 (1).HEIC"])
+        rows[5]["tags"]["ExifIFD:DateTimeOriginal"] = "2022:08:02 04:00:06"
+        self.assertIn("IMG_0005 (1).HEIC", selected())
+        self.assertEqual(len(list(pilot.candidates(self.data, self.roots))), 1)
+        self.assertEqual(len(list(pilot.candidates(self.data, self.roots, different_months=True))), 1)
+
+    def test_separated_clocks_journal_and_video_recheck(self):
+        clip = self.add_video(10)
+        clip["tags"] = {"QuickTime:CreateDate": "2021:09:01 00:01:00"}
+        known = self.add_video(10, suffix=" (2)")
+        self.add_video(11, None)
+        self.report.write_text(json.dumps(self.data))
+        with pilot.locked(self.state) as db:
+            pilot.prepare(db, self.state, self.roots, 10, single_writer=True)
+            pilot.execute(db, self.state, False, confirm)
+        with patch.object(pilot.scan, "check_share", side_effect=AssertionError):
+            preview = pilot.offline_summary(self.state, separated_clocks=True)
+        self.assertEqual(preview["separated_clocks"], dict(assessed=2, previously_applied=0,
+                         remaining=1, held={"unusable_clock": 1}))
+        with pilot.locked(self.state) as db:
+            pilot.prepare(db, self.state, self.roots, None, True, True, separated_clocks=True)
+            self.assertEqual(len(pilot.replay(db)[0]["videos"]), 2)
+            self.assertTrue(pilot.execute(db, self.state, False, confirm, per_file=True))
+            self.assertEqual(pilot.reconcile(db)[1], 1)
+        self.assertEqual(pilot.offline_summary(self.state)["previously_applied"], 11)
+        self.assertEqual(pilot.offline_summary(self.state, separated_clocks=True)["separated_clocks"]["remaining"], 0)
+        with pilot.locked(self.state) as db:
+            self.assertTrue(pilot.execute(db, self.state, True, confirm))
+            self.assertTrue(self.target.exists())
+            self.assertEqual(Path(clip["path"]).read_bytes(), b"synthetic clip")
+            pilot.prepare(db, self.state, self.roots, None, True, True, separated_clocks=True)
+            def change_video(prompt):
+                Path(known["path"]).write_bytes(b"changed")
+                return confirm(prompt)
+            with self.assertRaisesRegex(ValueError, "video changed"):
+                pilot.execute(db, self.state, False, change_video, per_file=True)
+            self.assertEqual(pilot.replay(db)[1], 0)
+            self.assertTrue((self.month / "IMG_0010 (1).HEIC").exists())
+            before = pilot.last(db, "plan")
+            with self.assertRaisesRegex(ValueError, "video changed"):
+                pilot.prepare(db, self.state, self.roots, None, True, True, separated_clocks=True)
+            self.assertEqual(pilot.last(db, "plan"), before)
+
     def test_different_months_clock_boundaries(self):
         photo = self.data["files"][0]
         photo["tags"] = {"ExifIFD:DateTimeOriginal": "2022:08:01 14:00:00+14:00"}
