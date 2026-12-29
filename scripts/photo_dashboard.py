@@ -35,7 +35,7 @@ def journal_projection(db, inventory, data):
     files = data["files"]
     originals = {f["path"]: f for f in files}
     pilot.require(len(originals) == len(files), "Duplicate inventory paths")
-    locations, operations = {}, {}
+    locations, operations, signatures = {}, {}, {}
     counts = Counter()
     while True:
         pilot.require(plan["mount"] == mount and plan["inventory"] == inventory and not pending,
@@ -58,6 +58,7 @@ def journal_projection(db, inventory, data):
             else:
                 operation = "renames"
             locations[src] = dst
+            signatures[src] = (sigs[i], move.get("sha256") or item.get("sha256"))
             operations[src] = operation
             counts[operation] += 1
         if not plan.get("parent"):
@@ -74,6 +75,7 @@ def journal_projection(db, inventory, data):
         item = original.copy()
         src = item["path"]
         if src in locations:
+            item["sig"], item["sha256"] = signatures[src]
             item.update(original_path=src, path=locations[src], root=0, action="completed",
                         operation=operations[src], reasons=[])
             item.pop("destination", None)
