@@ -332,8 +332,7 @@ def read_sidecar(root, item, device):
         return raw
 
 
-def diagnose(items, roots, device, verify, *, progress=False):
-    index = media_index(items)
+def sidecar_reads(items, roots, device, verify, progress):
     sidecars = [item for item in items if item["ext"] == "aae"]
     for item in sidecars:
         if item["root"] not in (0, 1):
@@ -341,6 +340,69 @@ def diagnose(items, roots, device, verify, *, progress=False):
         path = Path(item["path"])
         if not path.is_relative_to(roots[item["root"]]) or ".." in path.parts or path.suffix.lower() != ".aae":
             raise ValueError("The saved sidecar inventory does not match these roots")
+    verify()
+    for n, item in enumerate(sidecars, 1):
+        if progress and (n == 1 or n % 25 == 0 or n == len(sidecars)):
+            print(f"Checking AAE {n}/{len(sidecars)}", file=sys.stderr, flush=True)
+        root = roots[item["root"]]
+        try:
+            raw = scan.retry(lambda: read_sidecar(root, item, device), verify)
+        except (OSError, ValueError):
+            verify()
+            yield item, None, "unreadable_or_changed"
+        else:
+            if raw is None:
+                yield item, None, "over_size_limit"
+            else:
+                yield item, raw, "read"
+    verify()
+
+
+def format_summary(items, roots, device, verify, *, progress=False):
+    """Count outer plist format metadata without decoding adjustmentData."""
+    status = Counter()
+    identifiers = Counter()
+    patterns = defaultdict(Counter)
+    versions = defaultdict(Counter)
+    pattern_versions = defaultdict(lambda: defaultdict(Counter))
+    for item, raw, outcome in sidecar_reads(items, roots, device, verify, progress):
+        if raw is None:
+            status[outcome] += 1
+            continue
+        try:
+            fields = plistlib.loads(raw)
+        except PARSE_ERRORS:
+            status["invalid_plist"] += 1
+            continue
+        if not isinstance(fields, dict):
+            status["unexpected_structure"] += 1
+            continue
+        status["parsed"] += 1
+        identifier = fields.get("adjustmentFormatIdentifier")
+        if identifier is None or identifier == "":
+            identifier = "missing"
+        elif not isinstance(identifier, str) or not re.fullmatch(
+                r"com[.]apple[.][A-Za-z0-9][A-Za-z0-9._-]{0,119}", identifier, re.I | re.ASCII):
+            identifier = "other_or_unrecognized"
+        version = fields.get("adjustmentFormatVersion")
+        if version is None:
+            version = "missing"
+        elif not isinstance(version, (str, int, float)) or not re.fullmatch(
+                r"[0-9]{1,8}(?:[.][0-9]{1,8}){0,3}", str(version)):
+            version = "other"
+        identifiers[identifier] += 1
+        pattern = filename_pattern(item)
+        patterns[pattern][identifier] += 1
+        pattern_versions[pattern][identifier][str(version)] += 1
+        versions[identifier][str(version)] += 1
+    return dict(sidecars=sum(status.values()), status=status, formats=identifiers,
+                by_filename_pattern=patterns, versions_by_format=versions,
+                versions_by_filename_pattern=pattern_versions)
+
+
+def diagnose(items, roots, device, verify, *, progress=False):
+    index = media_index(items)
+    sidecars = [item for item in items if item["ext"] == "aae"]
     counts = {field: Counter() for field in ("status", "container", "encoding", "payload",
                                              "evidence", "edit_time_status")}
     timing = {field: Counter() for field in ("camera_outcomes", "candidate_times",
@@ -352,25 +414,14 @@ def diagnose(items, roots, device, verify, *, progress=False):
     fields = Counter()
     affected = set()
     details = []
-    verify()
-    for n, item in enumerate(sidecars, 1):
-        if progress and (n == 1 or n % 25 == 0 or n == len(sidecars)):
-            print(f"Checking AAE {n}/{len(sidecars)}", file=sys.stderr, flush=True)
-        root = roots[item["root"]]
+    for item, raw, outcome in sidecar_reads(items, roots, device, verify, progress):
         hits = set()
         camera = []
-        try:
-            raw = scan.retry(lambda: read_sidecar(root, item, device), verify)
-        except (OSError, ValueError):
-            verify()
-            result = {"status": "unreadable_or_changed"}
-        else:
-            if raw is None:
-                result = {"status": "over_size_limit"}
-            else:
-                result, hits, edit = inspect_bytes(raw, index)
-                if result["status"] == "parsed":
-                    camera = compare_camera(item, edit, media, timing)
+        result = {"status": outcome}
+        if raw is not None:
+            result, hits, edit = inspect_bytes(raw, index)
+            if result["status"] == "parsed":
+                camera = compare_camera(item, edit, media, timing)
         for field, counter in counts.items():
             if field in result:
                 counter[result[field]] += 1
@@ -380,7 +431,6 @@ def diagnose(items, roots, device, verify, *, progress=False):
         affected.update(i for i in hits if items[i]["action"] in CHANGES)
         candidates = [dict(path=items[i]["path"], action=items[i]["action"]) for i in sorted(hits)]
         details.append(dict(path=item["path"], candidates=candidates, camera_candidates=camera, **result))
-    verify()
     summary = dict(sidecars=len(sidecars), **counts, fields_present=fields, timing=timing,
                    filename_patterns=Counter(filename_pattern(i) for i in sidecars),
                    distinct_candidate_actions=Counter(items[i]["action"] for i in affected))
@@ -548,19 +598,16 @@ def saved_details(inventory):
     return json.loads(latest.read_text())
 
 
-def propose_associations(plan, details):
-    by_path = {str(item["path"]): item for item in plan.items}
+def validated_leads(by_path, details):
+    """Check that all sidecars and camera candidates belong to this saved inventory."""
     sidecars = {path for path, item in by_path.items() if item["ext"] == "aae"}
     if (len(details) != len(sidecars) or {d["path"] for d in details} != sidecars
             or any(d["status"] != "parsed" for d in details)):
         raise ValueError("Expected a complete AAE diagnostic for this inventory")
     media = defaultdict(set)
-    reserved = set(plan.occupied)
     for path, item in by_path.items():
         if item["ext"] in scan.PHOTOS | scan.VIDEOS:
             media[scan.COPY.sub("", scan.companion_stem(item))].add(path)
-        if item.get("destination"):
-            reserved.add(scan.key(item["destination"]))
     for entry in details:
         hint = scan.aae_camera_hint(entry["path"])
         if not hint:
@@ -574,7 +621,14 @@ def propose_associations(plan, details):
             if same != row["same_copy"]:
                 raise ValueError("AAE copy evidence differs from this inventory")
 
-    _, leads = evaluate_leads(details)
+    return evaluate_leads(details)[1]
+
+
+def propose_associations(plan, details):
+    by_path = {str(item["path"]): item for item in plan.items}
+    leads = validated_leads(by_path, details)
+    reserved = set(plan.occupied)
+    reserved.update(scan.key(item["destination"]) for item in plan.items if item.get("destination"))
     proposals = defaultdict(list)
     blocked = Counter()
     for source, original in leads.items():
@@ -606,7 +660,7 @@ def propose_associations(plan, details):
                 blocked=blocked, unresolved=len(details) - len(leads))
 
 
-def inspect_inventory(roots, state):
+def inspect_inventory(roots, state, *, formats=False):
     source = inventory_source(state)
     data = scan.read_report(source)
     items = data["files"]
@@ -621,6 +675,8 @@ def inspect_inventory(roots, state):
         if scan.check_share(roots) != share:
             raise RuntimeError("Share changed during diagnostic")
 
+    if formats:
+        return format_summary(items, roots, share[0], verify, progress=True)
     summary, details = diagnose(items, roots, share[0], verify, progress=True)
     output = Path(tempfile.mkdtemp(prefix="aae-", dir=source.parent))
     scan.write_json(output / "aae-private.json", details)
@@ -659,10 +715,12 @@ def demo():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--demo", action="store_true", help="Run only generated examples")
-    offline = parser.add_mutually_exclusive_group()
-    offline.add_argument("--offsets", action="store_true", help="Analyze saved AAE clock gaps offline")
-    offline.add_argument("--uniqueness", action="store_true", help="Check saved AAE timing leads offline")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--demo", action="store_true", help="Run only generated examples")
+    modes.add_argument("--formats", action="store_true",
+                         help="Read inventoried AAE files only and print aggregate format counts")
+    modes.add_argument("--offsets", action="store_true", help="Analyze saved AAE clock gaps offline")
+    modes.add_argument("--uniqueness", action="store_true", help="Check saved AAE timing leads offline")
     parser.add_argument("--mobile", type=Path, help="Original mounted mobile folder")
     parser.add_argument("--other", type=Path, help="Original mounted Other folder")
     args = parser.parse_args()
@@ -680,7 +738,7 @@ def main():
             parser.error("Choose --demo or provide both --mobile and --other")
         roots = tuple(Path(os.path.abspath(p.expanduser())) for p in (args.mobile, args.other))
         state = Path.home() / "Library/Application Support/SynologyPhotoScan"
-        summary = inspect_inventory(roots, state)
+        summary = inspect_inventory(roots, state, formats=args.formats)
     print(json.dumps(summary, indent=2))
     if not (args.demo or args.offsets or args.uniqueness) and summary["status"].get("parsed", 0) != summary["sidecars"]:
         return 1

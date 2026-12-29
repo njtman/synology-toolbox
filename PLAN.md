@@ -1,6 +1,6 @@
 # Synology Photos archive cleanup
 
-**Phase 2 in progress.** The [read-only scanner](scripts/photo_scan.py) passed synthetic tests and the first [local scan](README.md#scan-a-photo-archive-on-macos) completed. The owner reviews the offline dashboard and decides which report details to share. Every change to the archive requires separate approval.
+**Phase 4 in progress.** The mounted share rejected exclusive renames. The owner verified the [single-writer pilot](PILOT.md) in Synology Photos and tested rollback. Follow-up plans remain restricted to independent same-folder renames. Every plan and rollback requires owner approval.
 
 ## 1. Build and test the scanner
 
@@ -28,14 +28,16 @@ The [local rehearsal](scripts/photo_rehearsal.py) models the approval and recove
 
 1. Build a fresh manifest for one operation type. Bind the share identity, allowed roots, relative paths, file signatures, content checks, retained copies and related files to the exact batch. Exclude all unresolved items. Begin with at most ten independent renames.
 2. Take a single-writer lock and verify every operation before prompting. Require separate confirmation for each direction and each batch. Revalidate the manifest after approval and the relevant files immediately before each move.
-3. Keep quarantine outside the indexed tree on the same share. Verify same-volume exclusive moves on disposable data. Stop if the server cannot guarantee no replacement. A copy-and-remove fallback would introduce a separate destructive operation.
+3. Keep quarantine outside the indexed tree on the same share. Use exclusive renames on mounts that pass the disposable test. For the rename pilot only, the owner can select single-writer mode with all other writers paused. A file created after the final absence check could be overwritten.
 4. Persist the manifest, approval and ordered journal on the Mac, outside temporary storage. Flush intent before each move and verified completion afterward. After interruption, reopen the journal and check both paths against the saved identity and bytes. Stop if both paths exist, neither exists or content differs. Present the reconciled remainder for fresh approval.
 5. For rollback, list verified moves in reverse order. Check that each original location is free, the current copy matches and the share is unchanged. Require approval for this exact reverse batch. Verify every restored file and journal the result.
 
 - [ ] Establish a recovery copy or snapshot and test restoring sample files. Quarantine on the same NAS cannot protect against NAS loss.
 - [ ] Choose a quarantine directory on the same share outside the indexed photo tree. Preserve original relative paths by batch and source root. Pause iPhone uploads and other writers.
-- [ ] Develop and test a separate apply command on synthetic data. Require explicit confirmation of the exact reviewed batch. Reject incomplete scans, stale inputs and unexpected destinations. Recheck duplicate bytes against the retained copy. Require moves that cannot overwrite an existing file. Provide no deletion command.
-- [ ] Journal intent locally before each move and verify the result before marking it complete. Stop on a disconnect or partial group move. Reconcile both paths before retrying. Test rollback in reverse order with the same conflict checks and separate approval.
+- [x] Develop and test a separate rename-only pilot on synthetic data. Require explicit confirmation of the exact reviewed batch. Reject incomplete scans, stale inputs and unexpected destinations. Bind the selected rename mode to the plan. Provide no deletion command.
+- [x] Journal pilot intent locally before each move and verify the result before marking it complete. Stop on a disconnect. Reconcile both paths before retrying. Test rollback in reverse order with the same conflict checks and separate approval.
+- [x] Prepare independent follow-up rename plans with progress estimates, checkpoints and separate rollback for each plan.
+- [ ] Support coordinated groups and separate action types. Recheck duplicate bytes against the retained copy before quarantine and stop on partial group moves.
 
 ## 4. Validate before scaling up
 

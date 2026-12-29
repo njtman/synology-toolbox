@@ -5,6 +5,7 @@ A collection of community utilities and agent skills for Synology NAS and DSM.
 ## Available tools
 
 - [Photo archive scanner](scripts/photo_scan.py) inventories two sibling folders on a mounted Mac network share and reports possible cleanup actions. It opens archive files for reading only.
+- [Rename pilot](PILOT.md) tests exclusive moves on disposable files and prepares up to ten independent photo renames. Its separate apply and rollback commands can change real filenames after approval.
 - [Synology Photos Preview Generator](skills/codex/synology-generate-previews/SKILL.md) is a Codex skill that browses an existing photo library in Chrome so Synology Image Assistant can generate missing previews. It checks folder coverage and reports preview failures while leaving originals intact.
 
 ## Scan a photo archive on macOS
@@ -121,6 +122,8 @@ python3 scripts/photo_aae.py \
   --mobile "/Volumes/Example/Photos/MobileBackup" \
   --other "/Volumes/Example/Photos/Other"
 ```
+
+Add `--formats` to the mounted command above for a read-only count of adjustment format identifiers by filename pattern and versions by format. This rereads only inventoried AAE files, prints aggregate JSON and leaves saved reports unchanged. Only identifiers matching the `com.apple.` pattern and numeric versions are shown verbatim. Other values are grouped. Check that all sidecars parsed before comparing counts. Compare version counts within each format under `versions_by_filename_pattern`. A correlation alone cannot establish when a naming pattern was introduced. A format shared across naming patterns cannot establish the meaning of the letter O or identify an original.
 
 The diagnostic compares explicit filename and identifier hints in XML or binary property lists and embedded plist or JSON against the saved inventory. It never opens referenced media. It decodes one gzip or zlib stream up to 8 MiB and flags several other compression signatures without extracting them. A parsed sidecar may still contain an opaque payload.
 

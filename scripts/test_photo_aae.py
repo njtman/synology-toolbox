@@ -40,6 +40,30 @@ class AAETests(unittest.TestCase):
     def diagnose(self):
         return aae.diagnose(self.items, self.roots, self.device, lambda: None)
 
+    def test_formats_only(self):
+        fields = dict(adjustmentFormatIdentifier="com.apple.example",
+                      adjustmentFormatVersion="1.2", adjustmentData=b"private payload")
+        self.add_sidecar("IMG_O0851.aae", plistlib.dumps(fields))
+        fields["adjustmentFormatVersion"] = "1.10"
+        self.add_sidecar("IMG_0852 (2)O.aae", plistlib.dumps(fields, fmt=plistlib.FMT_BINARY))
+        self.add_sidecar("private.aae", plistlib.dumps(dict(
+            adjustmentFormatIdentifier="private.jpg", adjustmentFormatVersion="private")))
+        self.add_sidecar("missing.aae", plistlib.dumps({}))
+        self.add_sidecar("bad.aae", b"bad")
+        self.add_sidecar("changed.aae", b"old").write_bytes(b"changed")
+        with patch.object(aae, "decode_payload", side_effect=AssertionError):
+            result = aae.format_summary(self.items, self.roots, self.device, lambda: None)
+        self.assertEqual(result["sidecars"], 6)
+        self.assertEqual(result["status"], {"parsed": 4, "invalid_plist": 1, "unreadable_or_changed": 1})
+        self.assertEqual(result["formats"], {"com.apple.example": 2, "missing": 1, "other_or_unrecognized": 1})
+        for pattern in ("prefix_O", "copy_before_O"):
+            self.assertEqual(result["by_filename_pattern"][pattern], {"com.apple.example": 1})
+        self.assertEqual(result["versions_by_format"]["com.apple.example"], {"1.2": 1, "1.10": 1})
+        cross = result["versions_by_filename_pattern"]
+        self.assertEqual(cross["prefix_O"]["com.apple.example"], {"1.2": 1})
+        self.assertEqual(cross["copy_before_O"]["com.apple.example"], {"1.10": 1})
+        self.assertNotIn("private", json.dumps(result))
+
     def test_demo_stays_local(self):
         with patch.object(aae.scan, "check_share", side_effect=AssertionError), \
                 patch.object(Path, "home", side_effect=AssertionError):
@@ -292,6 +316,14 @@ class AAETests(unittest.TestCase):
         self.assertEqual(summary["distinct_candidate_actions"], {"move": 1})
         self.assertEqual(before, {p: (p.read_bytes(), p.stat().st_mtime_ns)
                                   for p in self.roots[1].iterdir()})
+        with patch.object(Path, "home", return_value=self.base), \
+                patch.object(aae.sys, "argv", args + ["--formats"]), \
+                patch.object(aae.scan, "check_share", return_value=(self.device, "synthetic")), \
+                patch.object(aae.tempfile, "mkdtemp", side_effect=AssertionError), \
+                patch.object(aae.scan, "write_json", side_effect=AssertionError), \
+                contextlib.redirect_stdout(io.StringIO()) as formats, contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(aae.main(), 0)
+        self.assertEqual(json.loads(formats.getvalue())["formats"], {"missing": 377})
         private = next(oscan.parent.glob("aae-*/aae-private.json"))
         self.assertEqual(len(json.loads(private.read_text())), 377)
         for secret in ["fixture-", "private.jpg", "secret-id", str(self.base)]:
