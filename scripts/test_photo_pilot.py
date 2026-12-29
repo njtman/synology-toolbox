@@ -915,6 +915,26 @@ with patch.object(pilot.scan, 'check_state'), patch.object(pilot.scan, 'check_sh
         self.data["summary"]["files"] = len(rows)
         self.assertEqual(len(list(pilot.candidates(self.data, self.roots))), 2)
 
+    def test_video_exclusions_distinguish_shared_clips_and_photo_counts(self):
+        boundary = self.add_video(1)
+        boundary["tags"] = {"QuickTime:CreateDate": "2022:09:01 01:00:00"}
+        first = self.data["files"][1]
+        second = dict(first, tags={"ExifIFD:DateTimeOriginal": "2022:09:01 01:00:01"})
+        missing = self.add_video(1, None, " (2)")
+        other = self.add_video(2)
+        other["action"] = "move"
+        result = pilot.video_exclusions(self.data["files"], [
+            (first, [boundary]), (second, [boundary]), (first, [missing, boundary])])
+        self.assertEqual(result["photo_proposals"], 3)
+        self.assertEqual(result["distinct_unknown_videos"], 2)
+        self.assertEqual(result["causes_by_video"], {"timezone_boundary": 1, "no_usable_tags": 1})
+        self.assertEqual(result["causes_by_photo"], {"timezone_boundary": 2, "mixed_causes": 1})
+        self.assertEqual(result["clock_checks_by_photo"], {
+            "all_clocks_separated": 1, "near_month_boundary": 1, "unusable_clock": 1})
+        self.assertEqual(result["other_video_actions"], {"review": 2, "move": 1})
+        self.assertEqual(result["linked_unknown_videos_in_other"], {"review": 2})
+        self.assertIsNone(pilot.different_month_result(first, [boundary]))
+
     def test_exclusion_counts_are_private_and_read_only(self):
         rows = self.data["files"]
         rows[1]["verified"] = True
@@ -945,5 +965,9 @@ with patch.object(pilot.scan, 'check_state'), patch.object(pilot.scan, 'check_sh
                          {"video_and_sidecar": 1, "sidecar_only": 1, "video_unknown_month": 1,
                           "video_same_month_possible": 1, "videos_all_different_months": 1})
         self.assertEqual(result["exclusions"]["overlapping_reasons"]["video_number"], 5)
+        videos = result["exclusions"]["video_diagnostic"]
+        self.assertEqual(videos["photo_proposals"], 1)
+        self.assertEqual(videos["causes_by_photo"], {"no_usable_tags": 1})
+        self.assertEqual(videos["unknown_videos_per_photo"], {"one": 1})
         self.assertNotIn("IMG_", json.dumps(result))
         self.assertEqual(before, (self.report.read_bytes(), journal.read_bytes()))

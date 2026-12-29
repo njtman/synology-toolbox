@@ -116,6 +116,12 @@ Preparation checks the matching videos' saved file signatures, checks the select
 
 After reviewing the plan, use `caffeinate -i python3 scripts/photo_pilot.py apply --per-file` for a fresh single-writer all-files plan. The earlier approval does not carry forward. Only photos in this group are renamed. No videos or sidecars move. Standard status, interruption recovery and separate rollback still apply.
 
+### Investigate unknown video months
+
+Run `python3 scripts/photo_pilot.py summary --exclusions` and read `exclusions.video_diagnostic`. The scope is the `video_unknown_month` photo proposals. A single video can block several photos, and a photo can have several same-number clips. The report counts distinct unknown-month video paths once and counts each photo once. The scanner reports the first date issue per video. A photo gets `mixed_causes` when its clips have different issues.
+
+The clock check uses all matching videos, including those with known months. It reports the first failed check per photo. `all_clocks_separated` means every recognized time comparison exceeded 28 hours and five seconds and the marker and projected-folder checks passed. This does not establish a correct month or authorize a rename. `other_video_actions` covers all videos in Other in the original inventory. `linked_unknown_videos_in_other` covers only the distinct unknown-month videos there involved in these holds.
+
 ## 7. Compare remaining sidecar exclusions offline
 
 Run `python3 scripts/photo_pilot.py summary --sidecars` after saving an AAE diagnostic for this inventory. The command checks the diagnostic against the inventory and reports aggregate counts for photos held solely by matching sidecar numbers or by sidecar and video numbers together. Each photo has one outcome. An unresolved sidecar keeps the entire camera number under consideration. For other photos, the report also checks whether a video would still block the rename under the different-month rules.

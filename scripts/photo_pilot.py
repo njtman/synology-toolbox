@@ -181,11 +181,7 @@ def capture_clocks(item):
     return clocks
 
 
-def different_month_result(photo, clips):
-    month = scan.capture_month(photo["tags"])
-    months = {scan.capture_month(clip["tags"]) for clip in clips}
-    if not month or None in months or month in months:
-        return None
+def video_clock_checks(photo, clips):
     if any(tag.split(":")[-1] in {"ContentIdentifier", "MediaGroupUUID", "StillImageTime"}
            and value not in (None, "") for tag, value in photo["tags"].items()):
         return "photo_identifier_or_live_marker"
@@ -202,6 +198,14 @@ def different_month_result(photo, clips):
                 scan.key(Path(clip["destination"]).parent) == scan.key(Path(photo["path"]).parent)):
             return "video_projected_into_same_folder"
     return "eligible"
+
+
+def different_month_result(photo, clips):
+    month = scan.capture_month(photo["tags"])
+    months = {scan.capture_month(clip["tags"]) for clip in clips}
+    if not month or None in months or month in months:
+        return None
+    return video_clock_checks(photo, clips)
 
 
 def candidates(data, roots, *, different_months=False, outcomes=None, aae_sources=None):
@@ -372,7 +376,33 @@ def completed_sources(db, ancestor, mount, inventory, aae_done=None):
     return completed
 
 
-def exclusion_counts(files, roots, eligible, *, sidecar_cases=None):
+def video_exclusions(files, cases):
+    """Count photo proposals separately from distinct clips, without assigning a month."""
+    unknown = {}
+    causes, clock_results, multiplicity = Counter(), Counter(), Counter()
+    for photo, clips in cases:
+        reasons = set()
+        count = 0
+        for clip in clips:
+            _, reason = scan.assess_month(clip["tags"])
+            if reason:
+                unknown[clip["path"]] = reason
+                reasons.add(reason)
+                count += 1
+        causes[next(iter(reasons)) if len(reasons) == 1 else "mixed_causes"] += 1
+        multiplicity["one" if count == 1 else "multiple"] += 1
+        result = video_clock_checks(photo, clips)
+        clock_results["all_clocks_separated" if result == "eligible" else result] += 1
+    other = [item for item in files if item["root"] == 1 and item["ext"] in scan.VIDEOS]
+    return dict(photo_proposals=len(cases), distinct_unknown_videos=len(unknown),
+                causes_by_video=Counter(unknown.values()), causes_by_photo=causes,
+                unknown_videos_per_photo=multiplicity, clock_checks_by_photo=clock_results,
+                other_video_actions=Counter(item["action"] for item in other),
+                linked_unknown_videos_in_other=Counter(item["action"] for item in other
+                                                       if item["path"] in unknown))
+
+
+def exclusion_counts(files, roots, eligible, *, sidecar_cases=None, video_cases=None):
     """Explain the complement of the actual pilot filter without changing eligibility."""
     local = Counter()
     targets = Counter()
@@ -440,6 +470,8 @@ def exclusion_counts(files, roots, eligible, *, sidecar_cases=None):
                     kind = "video_same_month_possible"
                 elif None in months:
                     kind = "video_unknown_month"
+                    if video_cases is not None:
+                        video_cases.append((item, clips))
                 else:
                     kind = "videos_all_different_months"
             number_only[kind] += 1
@@ -578,10 +610,13 @@ def offline_summary(state, *, exclusions=False, different_months=False, sidecars
                 held={reason: n for reason, n in outcomes.items() if reason != "eligible"})
         if exclusions or sidecars:
             cases = [] if sidecars else None
-            details = exclusion_counts(data["files"], roots, eligible, sidecar_cases=cases)
+            video_cases = [] if exclusions else None
+            details = exclusion_counts(data["files"], roots, eligible, sidecar_cases=cases,
+                                       video_cases=video_cases)
             require(sum(details["primary"].values()) == result["outside_standalone_filter"],
                     "Exclusion counts disagree with inventory")
             if exclusions:
+                details["video_diagnostic"] = video_exclusions(data["files"], video_cases)
                 result["exclusions"] = details
             if sidecars:
                 import photo_aae as aae
