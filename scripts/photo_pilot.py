@@ -306,7 +306,88 @@ def completed_sources(db, ancestor, mount, inventory):
     return completed
 
 
-def offline_summary(state):
+def exclusion_counts(files, roots, eligible):
+    """Explain the complement of the actual pilot filter without changing eligibility."""
+    local = Counter()
+    targets = Counter()
+    videos = defaultdict(list)
+    sidecars = defaultdict(set)
+    for item in files:
+        path = Path(item["path"])
+        number = camera(scan.companion_stem(item))
+        if number:
+            local[scan.key(path.parent), number] += 1
+            if item["ext"] in scan.VIDEOS:
+                videos[number].append(item)
+            if item["ext"] in scan.SIDECARS:
+                sidecars[number].add(item["ext"])
+        if item.get("destination"):
+            targets[scan.key(item["destination"])] += 1
+
+    primary, all_reasons, types = Counter(), Counter(), Counter()
+    number_only = Counter()
+    for item in files:
+        if item["action"] != "rename":
+            continue
+        path = Path(item["path"])
+        source = path.relative_to(roots[item["root"]])
+        if not item["root"] and str(source) in eligible:
+            continue
+        number = camera(path.stem)
+        ext = item["ext"]
+        types[ext if ext in scan.PHOTOS | scan.VIDEOS | scan.SIDECARS else "other"] += 1
+        reasons = []
+        if item["root"]:
+            reasons.append("outside_mobile")
+        if item["reasons"] or item.get("preserved_suffix"):
+            reasons.append("existing_hold")
+        if item.get("verified") or item.get("retained"):
+            reasons.append("duplicate_group")
+        if any(item.get(k) for k in ("partner", "related", "association", "still_image_time")):
+            reasons.append("linked_media")
+        if ext not in {"jpg", "jpeg", "heic"}:
+            reasons.append("other_format")
+        elif not item["root"]:
+            try:
+                check_names(source, Path(item["destination"]).relative_to(roots[0]))
+            except ValueError:
+                reasons.append("name_or_folder_pattern")
+        if targets[scan.key(item["destination"])] != 1:
+            reasons.append("competing_destination")
+        if not scan.capture_time(item, original_only=True):
+            reasons.append("missing_original_time")
+        elif scan.capture_month(item["tags"]) != scan.folder_month(source.parent.parts):
+            reasons.append("uncertain_or_mismatched_month")
+        if number and local[scan.key(path.parent), number] > 1:
+            reasons.append("same_folder_camera_number")
+        clips = videos.get(number, [])
+        edits = sidecars.get(number, set())
+        if not reasons and (clips or edits):
+            if edits:
+                kind = "video_and_sidecar" if clips else "sidecar_only"
+            else:
+                month = scan.capture_month(item["tags"])
+                months = {scan.capture_month(clip["tags"]) for clip in clips}
+                if month in months:
+                    kind = "video_same_month_possible"
+                elif None in months:
+                    kind = "video_unknown_month"
+                else:
+                    kind = "videos_all_different_months"
+            number_only[kind] += 1
+            primary["other_folder_camera_number_only"] += 1
+        else:
+            primary[reasons[0] if reasons else "unexplained"] += 1
+        if clips:
+            reasons.append("video_number")
+        if edits:
+            reasons.append("sidecar_number")
+        all_reasons.update(reasons or ["unexplained"])
+    return dict(primary=primary, overlapping_reasons=all_reasons, extensions=types,
+                other_folder_camera_number_only=number_only)
+
+
+def offline_summary(state, *, exclusions=False):
     require(state.is_dir(), "No local scan state")
     scan.check_state(state)
     journal = state / "pilot.sqlite"
@@ -326,9 +407,15 @@ def offline_summary(state):
         eligible = {m["source"] for m in candidates(data, roots)}
         require(completed <= eligible, "Journal disagrees with saved candidates")
         total = sum(item["action"] == "rename" for item in data["files"])
-        return dict(offline=True, original_rename_proposals=total, previously_applied=len(completed),
-                    eligible_before_live_checks=len(eligible - completed),
-                    outside_standalone_filter=total - len(eligible))
+        result = dict(offline=True, original_rename_proposals=total, previously_applied=len(completed),
+                      eligible_before_live_checks=len(eligible - completed),
+                      outside_standalone_filter=total - len(eligible))
+        if exclusions:
+            details = exclusion_counts(data["files"], roots, eligible)
+            require(sum(details["primary"].values()) == result["outside_standalone_filter"],
+                    "Exclusion counts disagree with inventory")
+            result["exclusions"] = details
+        return result
 
 
 def prepare(db, state, roots, limit, single_writer=False, advance=False):
@@ -692,7 +779,8 @@ def main():
     size.add_argument("--limit", default=100, type=int, help="Maximum files in this plan (1–1000)")
     size.add_argument("--all", action="store_true", help="Prepare all remaining eligible standalone renames")
     sub.add_parser("previous", help="Select the preceding plan after reversing the current one")
-    sub.add_parser("summary", help="Show remaining rename counts offline without checking the share")
+    summary = sub.add_parser("summary", help="Show remaining rename counts offline without checking the share")
+    summary.add_argument("--exclusions", action="store_true", help="Explain skipped rename proposals by cause")
     apply = sub.add_parser("apply")
     apply.add_argument("--per-file", action="store_true",
                        help="For an unstarted single-writer --all plan, verify each file at rename time")
@@ -706,7 +794,7 @@ def main():
     os.umask(0o077)
     state = Path.home() / "Library/Application Support/SynologyPhotoScan"
     if args.command == "summary":
-        print(json.dumps(offline_summary(state), indent=2))
+        print(json.dumps(offline_summary(state, exclusions=args.exclusions), indent=2))
         return
     with locked(state) as db:
         if args.command in ("probe", "prepare"):

@@ -57,6 +57,8 @@ Checking the previous batch cannot detect new companions in other folders. If up
 
 Run `python3 scripts/photo_pilot.py summary` at any time between operations for aggregate counts. It reads the saved inventory and local journal without touching the share. The remaining eligible count includes unapplied candidates in the current plan. Live checks can still block a rename.
 
+Use `python3 scripts/photo_pilot.py summary --exclusions` to break down excluded rename proposals offline. Each excluded file gets one primary reason. Overlapping reasons count all applicable checks. The separate camera-number breakdown covers only files that otherwise pass the standalone filter. Different recorded months suggest camera number reuse, but cannot rule out a companion. This report does not authorize changes or alter the filter.
+
 If the completed renames look correct in Synology Photos and the original mount and inventory are still current, keep writers paused and run this command.
 
 ```sh

@@ -572,3 +572,36 @@ with patch.object(pilot.scan, 'check_state'), patch.object(pilot.scan, 'check_sh
             rows.append(dict(path=str(self.roots[1] / name), root=1, ext=name.split(".")[-1]))
         self.data["summary"]["files"] = len(rows)
         self.assertEqual(len(list(pilot.candidates(self.data, self.roots))), 2)
+
+    def test_exclusion_counts_are_private_and_read_only(self):
+        rows = self.data["files"]
+        rows[1]["verified"] = True
+        rows[2]["tags"] = {}
+        for n, ext, date in [(1, "mov", None), (3, "mov", "2020:08:10"),
+                             (4, "mov", "2022:08:01"), (5, "mov", None),
+                             (6, "aae", None), (7, "aae", None), (7, "mp4", None)]:
+            name = f"IMG_{n:04} (1)O.aae" if ext == "aae" else f"IMG_{n:04}.{ext}"
+            rows.append(dict(path=str(self.roots[1] / name), root=1, ext=ext, action="review",
+                             tags={"ExifIFD:DateTimeOriginal": date + " 12:00:00"} if date else {}))
+        rows.append(dict(rows[0], path=str(self.month / "IMG_0008 (2).jpg"), action="keep",
+                         destination=None))
+        self.data["summary"]["files"] = len(rows)
+        self.report.write_text(json.dumps(self.data))
+        with pilot.locked(self.state) as db:
+            self.start(db, 1)
+            pilot.execute(db, self.state, False, confirm)
+        journal = self.state / "pilot.sqlite"
+        before = (self.report.read_bytes(), journal.read_bytes())
+        with patch.object(pilot.scan, "check_share", side_effect=AssertionError), \
+                patch.object(pilot, "file_info", side_effect=AssertionError):
+            result = pilot.offline_summary(self.state, exclusions=True)
+        self.assertEqual(result["outside_standalone_filter"], 8)
+        self.assertEqual(result["exclusions"]["primary"], {"duplicate_group": 1,
+                         "missing_original_time": 1, "other_folder_camera_number_only": 5,
+                         "same_folder_camera_number": 1})
+        self.assertEqual(result["exclusions"]["other_folder_camera_number_only"],
+                         {"video_and_sidecar": 1, "sidecar_only": 1, "video_unknown_month": 1,
+                          "video_same_month_possible": 1, "videos_all_different_months": 1})
+        self.assertEqual(result["exclusions"]["overlapping_reasons"]["video_number"], 5)
+        self.assertNotIn("IMG_", json.dumps(result))
+        self.assertEqual(before, (self.report.read_bytes(), journal.read_bytes()))
