@@ -19,7 +19,7 @@ Treat “image previews for all my content” as a full run across all three sup
 - **Default repair** When a thumbnail still shows an explicit preview error after loading settles, select it directly, use Generate Preview once and watch it render in place. Keep scrolling without refreshing. Allow up to 30 seconds for photos and 60 seconds for video thumbnails. Skip healthy, slow or ambiguous items. Report uncertain submissions without retrying them. A playback issue alone does not establish a broken thumbnail.
 - **Browse only or audit** Never select tiles or invoke Generate Preview. Automatic generation may still occur while browsing.
 
-Read [the repair workflow](references/repair.md) for selection and verification, or [browse-only guidance](references/browser-workflow.md) for passive runs. Prefer direct visual repair for every format. The scripted helpers are optional.
+Follow the [Chrome workflow](references/browser-workflow.md) for both modes. Prefer direct visual repair for every format. The scripted helpers are optional.
 
 Never change originals, metadata or settings. Never select entire folders or use Select All. Preserve existing user selections. Keep filenames, identifiers and URLs private. Leave the tab open.
 

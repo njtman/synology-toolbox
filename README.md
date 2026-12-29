@@ -182,7 +182,7 @@ The demonstration verifies a retained copy before moving a duplicate into quaran
 
 ## Generate and repair previews
 
-Open Synology Photos in connected Chrome with Image Assistant enabled. The skill searches for `.heic`, `.mov` and `.mp4` separately. It fixes persistent thumbnail errors as it scrolls. A thumbnail check does not verify video playback. Browse-only runs leave automatic generation enabled and skip manual repairs.
+Open Synology Photos in connected Chrome with Image Assistant enabled. The skill searches for `.heic`, `.mov` and `.mp4` separately. It fixes persistent thumbnail errors as it scrolls. A thumbnail check does not verify video playback. Browse-only runs and audits follow the same scrolling workflow with manual repairs disabled. No separate scan or repair plan is needed.
 
 > Use $synology-generate-previews to generate and repair image previews for all my content in Synology Photos.
 
