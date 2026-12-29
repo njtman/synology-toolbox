@@ -7,6 +7,7 @@ A collection of community utilities and agent skills for Synology NAS and DSM.
 - [Photo archive scanner](scripts/photo_scan.py) inventories two sibling folders on a mounted Mac network share and reports possible cleanup actions. It opens archive files for reading only.
 - [Rename pilot](PILOT.md) tests exclusive moves on disposable files and prepares up to ten independent photo renames. Its separate apply and rollback commands can change real filenames after approval.
 - [Synology Photos Preview Generator](skills/codex/synology-generate-previews/SKILL.md) is a Codex skill that browses an existing photo library in Chrome so Synology Image Assistant can generate missing previews. It checks folder coverage and reports preview failures while leaving originals intact.
+- [Synology Preview Repair](skills/codex/synology-repair-previews/SKILL.md) audits broken thumbnails in Chrome. It can invoke Generate Preview for approved items that still show a confirmed error and verify the result.
 
 ## Scan a photo archive on macOS
 
@@ -180,13 +181,23 @@ This demonstration creates two sample operations in a temporary local directory.
 
 The demonstration verifies a retained copy before moving a duplicate into quarantine. It journals intent before each exclusive move and verifies the resulting file. The temporary files and example journal expire on exit. Recovery tests simulate interruptions inside the rehearsal. Mounted-share support, persistent recovery across restarts and live approval are tracked in [issue #10](https://github.com/njtman/synology-toolbox/issues/10).
 
-## Run the preview skill
+## Choose a preview skill
 
-1. Open this repository in Codex and ask it to use the linked `SKILL.md`.
-2. Open Synology Photos in your connected Chrome profile. Sign in and make sure Synology Image Assistant is installed and enabled.
-3. Tell Codex which year or month to start with. Keep your Mac awake while it runs.
+Open this repository in Codex, sign in to Synology Photos in connected Chrome and leave Synology Image Assistant running with its extension enabled. Keep the Mac awake. Both skills work from the photo grid and leave original files alone.
 
-Example prompt: “Use `skills/codex/synology-generate-previews/SKILL.md` to generate missing previews in Synology Photos. Start with January 2025.”
+| Goal | Skill | Explicit Generate Preview commands |
+| --- | --- | --- |
+| Browse imported folders to generate missing previews | [synology-generate-previews](skills/codex/synology-generate-previews/SKILL.md) | Never |
+| Fix broken previews as they appear | [synology-repair-previews](skills/codex/synology-repair-previews/SKILL.md) | Single pilot, then up to eight approved failures visible together. Each item is verified. |
+
+The repair skill rechecks visible failures and watches each repaired thumbnail load in place. It continues from the same screen without reloading the page. If the grid stays stale for 30 seconds, the skill stops there and reports unverified items. Ask for an audit only if you want a report without explicit repairs.
+
+Image Assistant may generate missing previews automatically while browsing. A thumbnail check cannot verify the larger viewer image.
+
+- “Use `skills/codex/synology-generate-previews/SKILL.md` to browse January 2025 for missing previews.”
+- “Use `skills/codex/synology-repair-previews/SKILL.md` to fix broken HEIC previews in January 2025.”
+
+Run the synthetic checks with `node --test scripts/test_preview_repair.mjs`.
 
 ## Repository layout
 

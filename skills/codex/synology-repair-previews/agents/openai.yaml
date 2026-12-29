@@ -1,0 +1,4 @@
+interface:
+  display_name: "Synology Preview Repair"
+  short_description: "Fix broken photo previews as you browse"
+  default_prompt: "Use $synology-repair-previews to fix broken previews in the current Synology Photos folder in Chrome. Verify each repair and tell me how many were fixed and what remains."
