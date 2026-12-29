@@ -978,6 +978,133 @@ with patch.object(pilot.scan, 'check_state'), patch.object(pilot.scan, 'check_sh
         self.data["summary"]["files"] = len(rows)
         self.assertEqual(len(list(pilot.candidates(self.data, self.roots))), 2)
 
+    def start_videos(self, db, limit=1):
+        for i in range(4):
+            clip = self.add_video(20+i, "2022:08:13 00:00:00", " (2)" if i else "")
+            src = Path(clip["path"])
+            target = self.month / (src.name if i in (0, 2) else f"IMG_{20+i:04}.MOV")
+            clip.update(action="move", size=src.stat().st_size, destination=str(target),
+                        preserved_suffix=i == 2, verified=i == 3, reasons=[])
+        self.report.write_text(json.dumps(self.data))
+        pilot.prepare(db, self.state, self.roots, 1, single_writer=True)
+        pilot.execute(db, self.state, False, confirm)
+        with patch.object(pilot, "file_info", side_effect=AssertionError):
+            pilot.prepare(db, self.state, self.roots, limit, True, True, video_moves=True)
+        return self.roots[1] / "IMG_0020.MOV", self.month / "IMG_0020.MOV"
+
+    def test_video_pilot_bulk_history_and_reads(self):
+        with pilot.locked(self.state) as db:
+            src, dst = self.start_videos(db)
+            self.assertFalse(pilot.execute(db, self.state, False, lambda _: ""))
+            self.assertTrue(src.exists())
+            with patch.object(pilot, "file_info", wraps=pilot.file_info) as reads, \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertTrue(pilot.execute(db, self.state, False, confirm))
+            self.assertEqual(reads.call_count, 2)
+            self.assertIn("28/28 bytes", output.getvalue())
+            self.assertEqual(dst.read_bytes(), b"synthetic clip")
+            self.assertFalse(src.exists())
+            self.assertEqual(pilot.reconcile(db)[1], 1)
+            pilot.execute(db, self.state, True, confirm)
+            self.assertTrue(src.exists())
+            self.assertFalse(dst.exists())
+            pilot.prepare(db, self.state, self.roots, 2, True, True, video_moves=True)
+            pilot.execute(db, self.state, False, confirm)
+            pilot.prepare(db, self.state, self.roots, None, True, True, video_moves=True)
+            self.assertEqual(len(pilot.replay(db)[0]["moves"]), 1)
+            pilot.execute(db, self.state, False, confirm)
+            self.assertTrue((self.month / "IMG_0021.MOV").exists())
+            self.assertTrue((self.month / "IMG_0022 (2).MOV").exists())
+            self.assertTrue((self.roots[1] / "IMG_0023 (2).MOV").exists())
+        summary = pilot.offline_summary(self.state, video_moves=True)
+        self.assertEqual(summary["previously_applied"], 1)
+        self.assertEqual(summary["video_moves"]["previously_applied"], 3)
+        self.assertEqual(summary["video_moves"]["passed_offline"], 0)
+        with pilot.locked(self.state) as db:
+            pilot.execute(db, self.state, True, confirm)
+            pilot.previous_plan(db)
+            self.assertEqual(pilot.reconcile(db)[1], 2)
+            pilot.execute(db, self.state, True, confirm)
+            self.assertTrue(self.target.exists())
+            self.assertTrue(src.exists())
+
+    def test_video_disconnect_forward_and_reverse(self):
+        rename = pilot.os.rename
+        def disconnect(*args, **kwargs):
+            rename(*args, **kwargs)
+            raise KeyboardInterrupt
+        with pilot.locked(self.state) as db:
+            self.start_videos(db, None)
+        for reverse, expected in ((False, 1), (True, 2)):
+            with pilot.locked(self.state) as db:
+                with patch.object(pilot.os, "rename", disconnect), self.assertRaises(KeyboardInterrupt):
+                    pilot.execute(db, self.state, reverse, confirm)
+            with pilot.locked(self.state) as db:
+                with self.assertRaisesRegex(ValueError, "status"):
+                    pilot.execute(db, self.state, reverse, confirm)
+                self.assertEqual(pilot.reconcile(db)[1], expected)
+                self.assertTrue(pilot.execute(db, self.state, reverse, confirm))
+                self.assertEqual(pilot.reconcile(db)[1], 0 if reverse else 3)
+
+    def test_video_no_copy_fallback_and_resume(self):
+        with pilot.locked(self.state) as db:
+            src, dst = self.start_videos(db, None)
+            with patch.object(pilot.os, "rename", side_effect=OSError(errno.EXDEV, "device")), \
+                    self.assertRaises(OSError):
+                pilot.execute(db, self.state, False, confirm, per_file=True)
+            self.assertTrue(src.exists())
+            self.assertFalse(dst.exists())
+            self.assertEqual(pilot.reconcile(db)[1], 0)
+            with self.assertRaisesRegex(ValueError, "already started"):
+                pilot.execute(db, self.state, False, confirm, per_file=True)
+            self.assertTrue(pilot.execute(db, self.state, False, confirm))
+            self.assertTrue(dst.exists())
+
+    def test_video_conflict_and_folder_change(self):
+        with pilot.locked(self.state) as db:
+            src, dst = self.start_videos(db)
+            dst.write_bytes(b"occupied")
+            with self.assertRaises(FileExistsError):
+                pilot.execute(db, self.state, False, confirm)
+            self.assertEqual(dst.read_bytes(), b"occupied")
+            dst.rename(dst.with_name("different.mov"))
+            linked = self.month / "IMG_0020.HEIC"
+            linked.write_bytes(b"possible companion")
+            with self.assertRaisesRegex(ValueError, "companion"):
+                pilot.execute(db, self.state, False, confirm)
+            self.month.rename(self.month.with_name("saved"))
+            self.month.mkdir()
+            with self.assertRaisesRegex(ValueError, "folder identity"):
+                pilot.execute(db, self.state, False, confirm)
+            self.assertTrue(src.exists())
+
+    def test_video_rollback_conflict_and_post_move_corruption(self):
+        with pilot.locked(self.state) as db:
+            src, dst = self.start_videos(db)
+            pilot.execute(db, self.state, False, confirm)
+            src.write_bytes(b"occupied")
+            with self.assertRaises(FileExistsError):
+                pilot.execute(db, self.state, True, confirm)
+            self.assertEqual(src.read_bytes(), b"occupied")
+            src.rename(src.with_name("different.mov"))
+            dst.write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                pilot.execute(db, self.state, True, confirm)
+            self.assertFalse(src.exists())
+
+    def test_video_corrupt_digest_after_rename(self):
+        with pilot.locked(self.state) as db:
+            src, dst = self.start_videos(db)
+            original = pilot.file_info
+            def mismatch(*args, **kwargs):
+                sig, digest = original(*args, **kwargs)
+                return sig, "0"*64 if dst.exists() else digest
+            with patch.object(pilot, "file_info", mismatch), self.assertRaisesRegex(ValueError, "bytes changed"):
+                pilot.execute(db, self.state, False, confirm)
+            self.assertIsNotNone(pilot.replay(db)[2])
+            self.assertEqual(pilot.reconcile(db)[1], 1)
+            self.assertFalse(src.exists())
+
     def test_video_move_preview_offline(self):
         for n in range(20, 27):
             clip = self.add_video(n, "2022:08:04 10:00:00", " (2)")

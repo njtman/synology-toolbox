@@ -1,4 +1,4 @@
-"""Owner-operated macOS pilot. Independent photo renames and opt-in AAE pairs."""
+"""Owner-operated macOS pilot. Photo renames, AAE pairs and standalone video moves."""
 import argparse
 from collections import Counter, defaultdict
 from contextlib import closing, contextmanager, ExitStack
@@ -52,7 +52,7 @@ def directory(root, parts, device):
         yield parent
 
 
-def file_info(fd, name, device):
+def file_info(fd, name, device, *, tick=None):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as stream:
         info = os.fstat(stream.fileno())
@@ -63,6 +63,8 @@ def file_info(fd, name, device):
         for chunk in iter(lambda: stream.read(scan.BLOCK), b""):
             size += len(chunk)
             digest.update(chunk)
+            if tick:
+                tick(len(chunk))
         sig = scan.signature(info)
         require(size == info.st_size and sig == scan.signature(os.fstat(stream.fileno()))
                 and sig == scan.signature(os.stat(name, dir_fd=fd, follow_symlinks=False)),
@@ -374,6 +376,8 @@ def progress(label, done, total, started):
 
 
 def photo_sources(plan, count):
+    if plan.get("video_moves"):
+        return set()
     step = 2 if plan.get("paired") else 1
     require(count % step == 0, "Partially moved pair. Check status and finish apply or rollback")
     return {m["source"] for m in plan["moves"][:count:step]}
@@ -383,7 +387,7 @@ def record_locations(plan, done, locations):
     """Project the completed journal prefix into the original inventory."""
     mobile, other = map(Path, plan["mount"]["roots"])
     for i, move in enumerate(plan["moves"][:done]):
-        root = other if plan.get("paired") and i % 2 else mobile
+        root = other if plan.get("video_moves") or (plan.get("paired") and i % 2) else mobile
         locations[str(root / move["source"])] = str(mobile / move["target"])
 
 
@@ -600,7 +604,7 @@ def sidecar_breakdown(files, cases, details, supporting=None, eligible_pairs=Non
     return result
 
 
-def video_move_preview(files, roots, locations):
+def video_move_preview(files, roots, locations, choices=None):
     """Estimate standalone moves using journaled paths and the saved inventory only."""
     mobile, other = roots
     occupied, companions, edits, source_stems = set(), set(), set(), set()
@@ -619,9 +623,13 @@ def video_move_preview(files, roots, locations):
             companions.add((scan.key(path.parent), number or scan.key(path.stem)))
 
     holds, formats, names = Counter(), Counter(), Counter()
-    passed = size = largest = 0
+    passed = size = largest = applied = 0
     for item in files:
         if item["root"] != 1 or item["ext"] not in scan.VIDEOS or item["action"] != "move":
+            continue
+        if item["path"] in locations:
+            require(locations[item["path"]] == item["destination"], "Journal video target mismatch")
+            applied += 1
             continue
         formats[item["ext"]] += 1
         src, dst = Path(item["path"]), Path(item.get("destination") or "")
@@ -650,12 +658,14 @@ def video_move_preview(files, roots, locations):
         elif number in edits:
             holds["sidecar_number"] += 1
         else:
+            if choices is not None:
+                choices.append(item)
             passed += 1
             size += item["size"]
             largest = max(largest, item["size"])
             names["preserve_suffix" if item.get("preserved_suffix") else
                   "unchanged" if src.name == dst.name else "remove_suffix"] += 1
-    return dict(assessed=sum(formats.values()), by_extension=formats, held=holds,
+    return dict(previously_applied=applied, assessed=sum(formats.values()), by_extension=formats, held=holds,
                 passed_offline=passed, passed_names=names, passed_bytes=size, largest_passed_bytes=largest)
 
 
@@ -864,8 +874,160 @@ def move_pair_member(db, plan, i, reverse, sigs):
         sigs[i] = sig
 
 
+def video_paths(move):
+    src, dst = Path(move["source"]), Path(move["target"])
+    clean = scan.COPY.sub("", src.stem) + src.suffix
+    require(not src.is_absolute() and not dst.is_absolute() and ".." not in src.parts + dst.parts
+            and src.suffix.lower()[1:] in scan.VIDEOS and dst.name in (src.name, clean)
+            and move["month"] and scan.folder_month(dst.parent.parts) == move["month"],
+            "Invalid video relocation")
+    return src, dst
+
+
+@contextmanager
+def video_dirs(plan, move, initial=False, companions=None):
+    src, dst = video_paths(move)
+    mobile, other = verify_mount(plan)
+    device = plan["mount"]["share"][0]
+    with directory(other, src.parent.parts, device) as a, directory(mobile, dst.parent.parts, device) as b:
+        folders = [os.fstat(fd).st_ino for fd in (a, b)]
+        require(folders[0] != folders[1], "Video folders must be distinct")
+        if initial:
+            move["folders"] = folders
+        require(move["folders"] == folders, "Video folder identity changed")
+        if companions is not None:
+            # Only media companions are cached. Check both actual video names live.
+            for fd, folder, path in zip((a, b), folders, (src, dst)):
+                if folder not in companions:
+                    stems = set()
+                    for name in os.listdir(fd):
+                        ext = Path(name).suffix[1:].lower()
+                        if ext in scan.PHOTOS | scan.SIDECARS:
+                            stems.add(scan.companion_stem(dict(path=name, ext=ext)))
+                    companions[folder] = ({scan.COPY.sub("", stem) for stem in stems},
+                                          {camera(stem) for stem in stems})
+                stems, numbers = companions[folder]
+                number = camera(path.stem)
+                require(scan.COPY.sub("", scan.key(path.stem)) not in stems
+                        and not (fd == b and number and number in numbers),
+                        "Possible live video companion")
+        yield a, b
+
+
+def video_state(plan, move, a, b, *, read=False, tick=None):
+    src, dst = video_paths(move)
+    try:
+        info = os.stat(src.name, dir_fd=a, follow_symlinks=False)
+    except FileNotFoundError:
+        moved, fd, name = True, b, dst.name
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    else:
+        moved, fd, name = False, a, src.name
+        require_absent(b, dst.name)
+    device = plan["mount"]["share"][0]
+    sig = list(scan.signature(info))
+    require(stat.S_ISREG(info.st_mode) and info.st_dev == device and info.st_nlink == 1
+            and sig[:3] == move["sig"][:3], "Video identity, size or timestamp changed")
+    if read:
+        checked, digest = file_info(fd, name, device, tick=tick)
+        require(checked == sig and move["sha256"] in (None, digest), "Video bytes changed")
+        move["sha256"] = digest
+    return moved, sig
+
+
+def prepare_videos(db, state, mount, parent, report, data, locations, limit, restored):
+    mobile, other = map(Path, mount["roots"])
+    require(data["summary"]["complete"] and not data["summary"].get("offline")
+            and not data["summary"]["errors"] and len(data["files"]) == data["summary"]["files"],
+            "Expected complete original video inventory")
+    choices = []
+    video_move_preview(data["files"], (mobile, other), locations, choices)
+    choices.sort(key=lambda x: (Path(x["path"]).name != Path(x["destination"]).name,
+                                x["size"], x["path"]))
+    require(choices, "No more eligible videos")
+    print(f"{len(choices)} eligible videos before live checks")
+    moves = []
+    plan = dict(video_moves=True, mount=mount, inventory=report.parent.name, parent=parent,
+                mode="single-writer", moves=moves, nonce=secrets.token_hex(12), all_eligible=limit is None)
+    selected = choices[:limit]
+    started = time.monotonic()
+    companions = {}
+    progress("Checking video paths", 0, len(selected), started)
+    for item in selected:
+        src = str(Path(item["path"]).relative_to(other))
+        dst = str(Path(item["destination"]).relative_to(mobile))
+        move = dict(source=src, target=dst, month=scan.capture_month(item["tags"]),
+                    sig=item["sig"], sha256=item.get("sha256"))
+        require(item["size"] == move["sig"][1] > 0, "Invalid inventoried video size")
+        with video_dirs(plan, move, initial=True, companions=companions) as (a, b):
+            if src in restored:
+                prior, sig = restored[src]
+                require(prior["target"] == dst and prior["folders"] == move["folders"]
+                        and sig[:3] == move["sig"][:3] and move["sha256"] in (None, prior["sha256"]),
+                        "Restored video differs from inventory")
+                move.update(sig=sig, sha256=prior["sha256"])
+            require(video_state(plan, move, a, b) == (False, move["sig"]), "Video changed since scan")
+        moves.append(move)
+        progress("Checking video paths", len(moves), len(selected), started)
+    for field in ("source", "target"):
+        require(len({scan.key(m[field]) for m in moves}) == len(moves), "Duplicate video path")
+    verify_mount(plan)
+    record(db, "plan", plan=plan, digest=checksum(plan))
+    print("Prepared only. No archive changes.")
+    display(plan, range(len(moves)), False, state)
+
+
+def video_progress(moves, order, passes):
+    total = passes * sum(moves[i]["sig"][1] for i in order)
+    started = time.monotonic()
+    done, last_update = 0, 0
+    def tick(size, verified=False):
+        nonlocal done, last_update
+        done += size
+        now = time.monotonic()
+        if verified or now - last_update >= 2:
+            elapsed = now - started
+            eta = f"{elapsed*(total-done)/done:.0f}s" if done else "estimating"
+            print(f"SHA-256 {done:,}/{total:,} bytes · elapsed {elapsed:.0f}s · ETA {eta}",
+                  end="\r" if sys.stdout.isatty() and not verified else "\n", flush=True)
+            last_update = now
+    return tick
+
+
+def execute_videos(db, plan, order, reverse, sigs):
+    tick = video_progress(plan["moves"], order, 2)
+    companions = {}
+    for n, i in enumerate(order, 1):
+        move = plan["moves"][i]
+        print(f"Checking video {n}/{len(order)}", flush=True)
+        if n % BATCH_SIZE == 1:
+            companions.clear()
+        with video_dirs(plan, move, companions=None if reverse else companions) as (a, b):
+            require(video_state(plan, move, a, b, read=True, tick=tick) == (reverse, sigs[i]),
+                    "Unexpected pre-move video state")
+            src, dst = video_paths(move)
+            if reverse:
+                a, b, src, dst = b, a, dst, src
+            # Reopen and validate both folders after potentially lengthy hashing.
+            with video_dirs(plan, move) as (fresh_a, fresh_b):
+                record(db, "intent", index=i, reverse=reverse, sha256=move["sha256"])
+                require(scan.signature(os.stat(src.name, dir_fd=a, follow_symlinks=False)) == tuple(sigs[i]),
+                        "Source changed before video move")
+                require_absent(b, dst.name)
+                os.rename(src.name, dst.name, src_dir_fd=a, dst_dir_fd=b)
+                moved, sig = video_state(plan, move, fresh_a, fresh_b, read=True, tick=tick)
+                require(moved != reverse, "Video did not reach expected path")
+                record(db, "verified", index=i, moved=moved, sig=sig)
+        tick(0, verified=True)
+        print(f"Verified {n}/{len(order)} videos", flush=True)
+    return True
+
+
 def prepare(db, state, roots, limit, single_writer=False, advance=False, different_months=False,
-            aae_elsewhere=False, paired=False, separated_clocks=False):
+            aae_elsewhere=False, paired=False, separated_clocks=False, video_moves=False):
+    require(not video_moves or (advance and single_writer and not
+            (paired or separated_clocks or different_months or aae_elsewhere)),
+            "Video moves require a separate single-writer follow-up plan")
     require(not separated_clocks or (advance and not (different_months or paired or aae_elsewhere)),
             "Separated clocks require a separate follow-up plan")
     require(not paired or (advance and single_writer and not different_months and not aae_elsewhere),
@@ -895,7 +1057,8 @@ def prepare(db, state, roots, limit, single_writer=False, advance=False, differe
     report = latest(state)
     if advance:
         require(report.parent.name == old["inventory"], "New inventory. Do not mix plan histories")
-        completed = completed_sources(db, parent, mount, old["inventory"])
+        locations = {} if video_moves else None
+        completed = completed_sources(db, parent, mount, old["inventory"], locations=locations)
         # A rollback still needs live signatures before reusing restored files.
         reuse_completed = single_writer and count == len(old["moves"])
         if reuse_completed:
@@ -906,6 +1069,11 @@ def prepare(db, state, roots, limit, single_writer=False, advance=False, differe
     require((advance and limit is None) or (limit is not None and 1 <= limit <= maximum),
             f"Choose between one and {maximum} renames")
     print("Selecting candidates from the local inventory.", flush=True)
+    if video_moves:
+        restored = {}
+        if old.get("video_moves") and not count:
+            restored = {m["source"]: (m, sig) for m, sig in zip(old["moves"], replay(db)[3])}
+        return prepare_videos(db, state, mount, parent, report, data, locations, limit, restored)
     aae_sources = None
     if aae_elsewhere or paired:
         import photo_aae as aae
@@ -995,6 +1163,11 @@ def replay(db, start=None):
     require(plan.get("mode", "exclusive") in ("single-writer", "exclusive"), "Unknown rename mode")
     require(0 <= plan.get("parent", 0) < start, "Invalid plan history")
     maximum = 1000 if plan.get("parent") else 10
+    if plan.get("video_moves"):
+        require(plan.get("parent") and plan.get("mode") == "single-writer" and not plan.get("paired"),
+                "Invalid video plan")
+        for move in plan["moves"]:
+            video_paths(move)
     if plan.get("paired"):
         require(plan.get("parent") and plan.get("mode") == "single-writer"
                 and len(plan["moves"]) % 2 == 0, "Invalid pair plan")
@@ -1016,6 +1189,11 @@ def replay(db, start=None):
             i = event["index"]
             require(pending is None and 0 <= i < len(sigs) and i == count - int(event["reverse"]),
                     "Invalid move order")
+            if plan.get("video_moves"):
+                digest = event["sha256"]
+                require(re.fullmatch("[a-f0-9]{64}", digest)
+                        and plan["moves"][i]["sha256"] in (None, digest), "Invalid video hash history")
+                plan["moves"][i]["sha256"] = digest
             pending = event
         elif kind in ("verified", "reconciled"):
             require(pending and event["index"] == pending["index"], "Incomplete journal history")
@@ -1082,6 +1260,13 @@ def batch_access(plan):
 
 
 def observed_positions(plan):
+    if plan.get("video_moves"):
+        hashed = [i for i, m in enumerate(plan["moves"]) if m.get("sha256")]
+        tick = video_progress(plan["moves"], hashed, 1)
+        for move in plan["moves"]:
+            with video_dirs(plan, move) as (a, b):
+                yield video_state(plan, move, a, b, read=bool(move["sha256"]), tick=tick)
+        return
     device = plan["mount"]["share"][0]
     if plan.get("paired"):
         for i in range(0, len(plan["moves"]), 2):
@@ -1131,6 +1316,9 @@ def previous_plan(db):
 
 
 def display(plan, order, reverse, state):
+    if plan.get("video_moves"):
+        size = sum(plan["moves"][i]["sig"][1] for i in order)
+        print(f"Standalone video moves · {len(order)} videos · {size:,} bytes. SHA-256 before and after each move.")
     if plan.get("paired"):
         print("Paired changes. Timing suggests ownership but cannot establish it. Both files will be checked.")
     if plan.get("aae_evidence"):
@@ -1147,7 +1335,10 @@ def display(plan, order, reverse, state):
     def line(i):
         move = plan["moves"][i]
         a, b = move["source"], move["target"]
-        if plan.get("paired"):
+        if plan.get("video_moves"):
+            mobile, other = plan["mount"]["roots"]
+            a, b = str(Path(other) / a), str(Path(mobile) / b)
+        elif plan.get("paired"):
             mobile, other = plan["mount"]["roots"]
             a, b = str(Path(other if i % 2 else mobile) / a), str(Path(mobile) / b)
         if reverse:
@@ -1188,7 +1379,14 @@ def unstarted_plan(db, state):
 def execute(db, state, reverse, ask=approve, *, per_file=False):
     require(not (per_file and reverse), "Rollback requires full reconciliation")
     def validate():
-        return unstarted_plan(db, state) if per_file else reconcile(db)
+        if per_file:
+            return unstarted_plan(db, state)
+        plan, count, pending, sigs = replay(db)
+        if plan.get("video_moves"):
+            require(not pending, "Interrupted video move. Run status before continuing")
+            verify_mount(plan)
+            return plan, count, sigs
+        return reconcile(db)
 
     plan, count, sigs = validate()
     single_writer = plan.get("mode") == "single-writer"
@@ -1208,7 +1406,11 @@ def execute(db, state, reverse, ask=approve, *, per_file=False):
         print("Journal shows 0 moves started in this plan. Each file will be checked before and after rename.")
         print("A later conflict stops the plan and leaves earlier verified renames in place.")
     print(direction, len(order), "file operations. Review every path.")
-    if plan.get("paired"):
+    if plan.get("video_moves"):
+        safety_label = " VIDEO MOVES"
+        if not per_file:
+            print("Files are checked individually. A later failure leaves earlier verified moves in place.")
+    elif plan.get("paired"):
         safety_label = " AAE PAIRS"
         if count % 2:
             print("One pair is partially moved. This operation will finish or reverse it.")
@@ -1233,6 +1435,8 @@ def execute(db, state, reverse, ask=approve, *, per_file=False):
     if not reverse and (plan.get("paired") or plan.get("separated_clocks")) and plan["videos"]:
         verify_support(plan["videos"], verify_mount(plan), plan["mount"]["share"][0], "video")
     record(db, "approval", token=token, order=order, per_file=per_file)
+    if plan.get("video_moves"):
+        return execute_videos(db, plan, order, reverse, sigs)
     device = plan["mount"]["share"][0]
     started = time.monotonic()
     if plan.get("paired"):
@@ -1307,8 +1511,8 @@ def main():
                            help="Use a non-atomic destination check and ordinary rename in both directions")
     follow = sub.add_parser("next", help="Prepare a follow-up plan from the current inventory")
     size = follow.add_mutually_exclusive_group()
-    size.add_argument("--limit", type=int, help="Maximum photos (1–1000, default 1 for pairs, otherwise 100)")
-    size.add_argument("--all", action="store_true", help="Prepare all eligible photos in the selected mode")
+    size.add_argument("--limit", type=int, help="Maximum items (1–1000, default 1 for pairs or videos, otherwise 100)")
+    size.add_argument("--all", action="store_true", help="Prepare all eligible items in the selected mode")
     sub.add_parser("previous", help="Select the preceding plan after reversing the current one")
     summary = sub.add_parser("summary", help="Show remaining rename counts offline without checking the share")
     summary.add_argument("--exclusions", action="store_true", help="Explain skipped rename proposals by cause")
@@ -1319,6 +1523,8 @@ def main():
     for command in (follow, summary):
         group = command.add_mutually_exclusive_group()
         if command is follow:
+            group.add_argument("--video-moves", action="store_true",
+                               help="Move standalone videos from Other into existing capture-month folders")
             group.add_argument("--aae-pairs", action="store_true",
                                help="Rename photos and move likely AAE sidecars from Other (limit counts pairs)")
             group.add_argument("--aae-elsewhere", action="store_true",
@@ -1353,15 +1559,19 @@ def main():
                 prepare(db, state, roots, args.limit, single_writer=args.single_writer)
         elif args.command == "next":
             plan = replay(db)[0]
-            limit = args.limit if args.limit is not None else (1 if args.aae_pairs else 100)
+            limit = args.limit if args.limit is not None else (1 if args.aae_pairs or args.video_moves else 100)
             prepare(db, state, verify_mount(plan), None if args.all else limit,
                     single_writer=plan.get("mode") == "single-writer", advance=True,
                     different_months=args.different_months, aae_elsewhere=args.aae_elsewhere,
-                    paired=args.aae_pairs, separated_clocks=args.separated_clocks)
+                    paired=args.aae_pairs, separated_clocks=args.separated_clocks,
+                    video_moves=args.video_moves)
         elif args.command == "previous":
             previous_plan(db)
         elif args.command == "status":
             plan, count, _ = reconcile(db)
+            if plan.get("video_moves"):
+                hashed = sum(bool(m.get("sha256")) for m in plan["moves"])
+                print(f"SHA-256 checked for {hashed} videos. Remaining unstarted files checked by metadata.")
             if plan.get("paired"):
                 print(f"{count // 2} complete pairs, {count % 2} partial pairs.")
             print(f"Verified {count}/{len(plan['moves'])} at proposed names.")

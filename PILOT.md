@@ -199,3 +199,27 @@ For a successfully prepared, unstarted single-writer batch, use `caffeinate -i p
 Run `python3 scripts/photo_pilot.py summary --video-moves` and inspect `video_moves`. This reads the saved inventory and local journal, including completed photo and AAE operations. It covers only video move proposals in Other. Live Photo reunifications, quarantine and review stay separate.
 
 Each proposal gets one outcome. The preview checks paths, capture month, duplicate and linked-media flags, occupied or competing destinations, possible companions and shared sidecar numbers. Shared numbers are conservative holds for investigation. The name and byte totals cover proposals that passed these offline checks. Bytes describe file sizes, not transfer volume. The summary cannot see unrecorded changes on the share. It creates no execution plan and moves no files.
+
+## 13. Move standalone videos from Other
+
+Keep all other writers paused. Confirm the recovery copy covers both roots, the sample restore worked, and the journal and mount are still available. This opt-in mode inherits the single-writer race described in section 2. A concurrent writer can lose a file between the destination check and rename.
+
+Prepare one small video, preferring an unchanged name. Preparation reads the local inventory and journal, checks live folders, companions, signatures and destination availability, and creates a local plan. No video contents are streamed at this stage.
+
+```sh
+python3 scripts/photo_pilot.py next --video-moves --limit 1
+```
+
+Stop if preparation fails. Review both absolute paths. Apply only if the prompt says VIDEO MOVES and the source, name and month look right.
+
+```sh
+caffeinate -i python3 scripts/photo_pilot.py apply
+```
+
+The pilot reads each file for SHA-256 immediately before moving it, records the hash in the journal intent, performs a same-share rename, and verifies identity and SHA-256 at the new path. It never falls back to copying and deleting. Hash progress counts both reads. Check `python3 scripts/photo_pilot.py status` and confirm playback in Synology Photos. Status rereads videos with known hashes. Unstarted videos without hashes receive metadata checks.
+
+For the one-file test, run `python3 scripts/photo_pilot.py rollback`, then `python3 scripts/photo_pilot.py status`. Expect zero of one at the proposed destination and the original file back in Other. Leave the reversed plan selected so preparation can reuse the verified signature.
+
+After the pilot passes, prepare ten videos with `next --video-moves --limit 10`. This includes the reversed pilot if still eligible. Review, apply and check playback. Use `summary --video-moves` for offline counts, including previously applied videos separately from photo renames. For the remaining batch use `next --video-moves --all`, check the private list and use ordinary `apply`. Keep the Mac awake during long operations.
+
+A failure leaves earlier verified moves in place. Keep the journal, run `status` and stop if reconciliation fails. After successful reconciliation, ordinary `apply` resumes forward work or `rollback` reverses the completed portion of the current plan in reverse order. Continue interrupted rollbacks with `rollback`. Both directions check each video immediately before and after moving it.
