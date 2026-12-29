@@ -4,7 +4,10 @@ const snapshot = JSON.parse(byId("data").textContent);
 const audit = JSON.parse(byId("audit").textContent);
 byId("data").remove();
 const files = snapshot.files;
-const labels = {
+const journal = snapshot.progress;
+const operations = {renames:"Photo renames", videos:"Standalone videos", sidecars:"AAE relocations",
+  live_pairs:"Live Photos reunited", live_stills:"Live Photo still renames"};
+const labels = journal ? {review:"Review", quarantine:"Quarantine", completed:"Completed", keep:"Keep"} : {
   keep: "Keep", rename: "Rename", move: "Move", reunite: "Reunite",
   associate: "Associate", quarantine: "Quarantine", review: "Review"
 };
@@ -22,13 +25,17 @@ const storageKey = "photo-review:<!--SNAPSHOT-->";
 let deferred = new Set();
 let persistent = false;
 let action = "";
-let view = "all";
+let view = journal ? "outstanding" : "all";
 let matches = [];
 let page = 0;
 let sort = "";
 let direction = 1;
 
 const guidance = {
+  "Outstanding rename": "The pilot left this filename unchanged. Check same-number videos, sidecars and naming conflicts before renaming.",
+  "Outstanding video relocation": "This video remains in Other. Check for companions and duplicates before moving it.",
+  "Outstanding relocation": "Check the capture month and destination before moving this file.",
+  "Live Photo on hold": "Check for additional files with the same stem before moving this clip. Inspect its matching still below.",
   "AAE original on hold": "The likely original is under review or proposed for quarantine. Leave the sidecar in place.",
   "AAE destination conflict": "Another file occupies or claims the proposed sidecar name. Keep the original edit file in place.",
   "missing or uncertain capture month": "Check the recorded dates against the original on your phone. If you cannot confirm the month, defer the file. A copy date may reflect the backup.",
@@ -149,7 +156,7 @@ for (const [index, file] of files.entries()) {
   file.reasons = [...new Set(file.reasons || [])];
   file.live = Boolean(file.partner || file.reasons.some(reason =>
     reason.startsWith("identifier ") || reason === "unpaired still image time"));
-  file.search = [file.path, file.destination, file.retained, file.partner, ...(file.association || [])].join("\n").normalize().toLowerCase();
+  file.search = [file.path, file.original_path, file.destination, file.retained, file.partner, ...(file.association || [])].join("\n").normalize().toLowerCase();
   if (file.group) {
     if (!groups.has(file.group)) groups.set(file.group, []);
     groups.get(file.group).push(file);
@@ -162,13 +169,33 @@ for (const [index, file] of files.entries()) {
 }
 
 byId("source").textContent = [
-  snapshot.offline ? "Reclassified" : "Scanned",
+  journal ? "Pilot journal · Inventory from" : snapshot.offline ? "Reclassified" : "Scanned",
   new Date(snapshot.timestamp).toLocaleString(undefined, {dateStyle:"medium", timeStyle:"short"}),
   number(snapshot.skipped) + " entries skipped"
 ].join(" · ");
 byId("total").textContent = number(files.length) + " files · " + bytes(totalSize);
 
+if (journal) {
+  const {review = 0, quarantine = 0} = journal.totals;
+  const remaining = review + quarantine;
+  const settled = files.length - remaining;
+  byId("journal").hidden = false;
+  document.body.classList.add("reconciled");
+  byId("remaining").textContent = number(remaining);
+  byId("split").textContent = number(review) + " to review · " + number(quarantine) + " proposed for quarantine";
+  byId("resolved").textContent = number(settled) + " kept or completed";
+  byId("meter").max = files.length || 1;
+  byId("meter").value = settled;
+  byId("percent").textContent = (100 * settled / (files.length || 1)).toFixed(2) + "%";
+  for (const [key, label] of Object.entries(operations)) {
+    const cell = add(byId("milestones"), "div");
+    add(cell, "strong", number(journal.operations[key] || 0));
+    add(cell, "small", label);
+  }
+  document.querySelector("footer").textContent = "Paths reflect the saved inventory and completed pilot operations. Changes made outside the pilot are not visible here.";
+}
 const views = {
+  ...(journal ? {outstanding: ["Outstanding", f => ["review","quarantine"].includes(f.action)]} : {}),
   all: ["All files", () => true],
   duplicates: ["Duplicates", f => Boolean(f.group)],
   live: ["Live Photos", f => f.live]
@@ -180,6 +207,7 @@ for (const [id, [label, test]] of Object.entries(views)) {
   add(button, "small", number(files.filter(test).length));
   button.onclick = () => {
     view = id;
+    if (journal) action = "";
     sort = id === "duplicates" ? "group" : "";
     direction = 1;
     refresh();
@@ -194,6 +222,7 @@ for (const [id, label] of Object.entries(labels)) {
   add(button, "small", bytes(size));
   button.onclick = () => {
     action = action === id ? "" : id;
+    if (journal) view = "all";
     refresh();
   };
   if (count) add(byId("distribution"), "i", undefined, id).style.flex = count;
@@ -341,7 +370,10 @@ function renderPage() {
     if (file.association) add(current, "small", "Linked AAE proposal");
     add(add(row, "td"), "span", deferred.has(file.index) ? "Deferred" : labels[file.action], "badge " + file.action);
     const proposal = add(row, "td");
-    if (file.action === "review") {
+    if (file.operation) {
+      add(proposal, "span", operations[file.operation]);
+      add(proposal, "small", "From " + filename(file.original_path));
+    } else if (file.action === "review") {
       add(proposal, "span", file.reasons[0] || "Manual review");
       if (file.reasons.length > 1) add(proposal, "small", "+" + (file.reasons.length - 1) + " more");
     } else if (file.retained) {
@@ -380,7 +412,8 @@ function inspect(file) {
     if (!other || file === other) add(details, "div", text, "detail");
     else add(details, "button", text, "link").onclick = () => inspect(other);
   }
-  section("Current path", file.path);
+  section(journal ? "Journal path" : "Current path", file.path);
+  if (file.original_path) section("Original path", file.original_path);
   if (file.preserved_suffix) {
     section("Numbered filename preserved", "Another file with different contents would share the clean name. The existing suffix distinguishes this file.");
   }
@@ -489,7 +522,7 @@ byId("clear").onclick = () => {
   for (const field of [...filters, "search"]) byId(field).value = "";
   action = "";
   byId("scope").value = "pending";
-  view = "all";
+  view = journal ? "outstanding" : "all";
   sort = "";
   refresh();
 };

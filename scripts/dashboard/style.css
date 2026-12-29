@@ -118,3 +118,26 @@ body:has(dialog[open]) { overflow:hidden }
   .pages { gap:5px }
   .status { font-size:11px }
 }
+
+.completed { --accent:#168271; --tint:#e4f7f2 }
+.reconciled #actions { grid-template-columns:repeat(4,1fr) }
+#journal { margin-bottom:16px; background:#182f49; color:white; border-radius:14px; overflow:hidden }
+.summary { padding:22px 28px; display:flex; align-items:center; gap:32px; justify-content:space-between }
+.summary small { display:block; font-size:13px; color:#bcd3e9 }
+.summary strong { font-size:34px; letter-spacing:-1px; margin-right:16px }
+.summary span { font-size:13px; color:#dbe9f7 }
+.progress { width:38% }
+.progress div { display:flex; justify-content:space-between; gap:10px }
+#meter { width:100%; appearance:none; border:0; height:9px; background:#49627c; border-radius:5px; overflow:hidden; margin-top:9px }
+#meter::-webkit-progress-bar { background:#49627c }
+#meter::-webkit-progress-value { background:#70d7be }
+#meter::-moz-progress-bar { background:#70d7be }
+#milestones { display:grid; grid-template-columns:repeat(5,1fr); padding:17px 28px; border-top:1px solid #385069; gap:16px }
+#milestones strong { display:block; font-size:20px; font-weight:600 }
+#milestones small { color:#c2d6ea }
+@media (max-width:760px) {
+  .summary { align-items:stretch; flex-direction:column; gap:12px; padding:16px }
+  .progress { width:100% }
+  #milestones,.reconciled #actions { grid-template-columns:repeat(2,1fr) }
+  #milestones { padding:16px }
+}

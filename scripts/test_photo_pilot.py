@@ -1158,6 +1158,47 @@ with patch.object(pilot.scan, 'check_state'), patch.object(pilot.scan, 'check_sh
             self.assertEqual(pilot.replay(db)[1], 0)
             self.assertTrue((self.month / "IMG_0002 (1).HEIC").exists())
 
+    def test_journal_dashboard_offline(self):
+        from photo_dashboard import dashboard_snapshot, render_dashboard
+        with pilot.locked(self.state) as db:
+            self.live_setup(db)
+            pilot.prepare(db, self.state, self.roots, 1, True, True, live_photos=True)
+            pilot.execute(db, self.state, False, confirm)
+        data = json.loads(self.report.read_text())
+        data["summary"]["skipped"] = {}
+        for item in data["files"]:
+            item.setdefault("size", item.get("sig", [0, 8])[1])
+        data["files"][7].update(action="quarantine", retained=data["files"][0]["path"])
+        self.report.write_text(json.dumps(data))
+        original = render_dashboard(self.report, data).read_text().split("photo-review:")[1][:64]
+        with patch.object(pilot.scan, "check_share", side_effect=AssertionError), \
+                patch.object(pilot, "directory", side_effect=AssertionError):
+            report, projected = dashboard_snapshot(self.state, self.report)
+            output = render_dashboard(report, projected).read_text()
+        self.assertEqual(output.split("photo-review:")[1][:64], original)
+        payload = json.loads(output.split('id="data">')[1].split("</script>")[0])
+        self.assertEqual(payload["progress"]["operations"], {"renames": 1, "live_pairs": 1, "live_stills": 1})
+        self.assertEqual(payload["progress"]["totals"]["completed"], 3)
+        rows = payload["files"]
+        self.assertEqual(rows[7]["retained"], str(self.target))
+        self.assertEqual(rows[7]["action"], "quarantine")
+        self.assertEqual(rows[2]["partner"], rows[12]["path"])
+        self.assertEqual(rows[12]["root"], 0)
+        self.assertNotIn("destination", rows[12])
+        self.assertEqual(rows[12]["original_path"], data["files"][12]["path"])
+        self.assertEqual(rows[1]["action"], "review")
+        self.assertNotIn("sig", rows[0])
+        with pilot.locked(self.state) as db:
+            pilot.execute(db, self.state, True, confirm)
+        _, projected = dashboard_snapshot(self.state, self.report)
+        self.assertEqual(projected["progress"]["operations"], {"renames": 1})
+        self.assertEqual(projected["files"][12]["action"], "review")
+        self.assertEqual(projected["files"][12]["root"], 1)
+        with pilot.locked(self.state) as db:
+            pilot.record(db, "intent", index=0, reverse=False)
+        with self.assertRaisesRegex(ValueError, "Unresolved"):
+            dashboard_snapshot(self.state, self.report)
+
     def test_live_roundtrip_mixed_and_history(self):
         with pilot.locked(self.state) as db:
             self.live_setup(db)

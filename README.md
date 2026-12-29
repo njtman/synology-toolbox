@@ -156,9 +156,13 @@ Each run writes aggregate `aae-summary.json` and sensitive `aae-private.json` un
 python3 scripts/photo_scan.py --dashboard
 ```
 
-On macOS this opens a self-contained, read-only `review.html` in your default browser. The command uses the latest scan and its most recent reclassification, if newer. It works with the share disconnected. It requires a completed report. The HTML contains private paths and dates. Keep it local alongside the source report. Running the command again replaces the generated HTML for that snapshot.
+On macOS this opens a self-contained, read-only `review.html` in your default browser. With a pilot plan, the command uses the matching original inventory and replays the active journal history. Without a plan, it uses the latest scan and its most recent reclassification, if newer. It works with the share disconnected. It requires a completed report. The HTML contains private paths and dates. Keep it local alongside the source report. Running the command again replaces the generated HTML for that snapshot.
 
-Select an action at the top to filter the file list. Select **Rename** to see the most common suffixes, or **Review** and a reason to investigate uncertain dates. The top totals and dropdown counts describe the full archive. Charts and result counts reflect the current filters. Click a chart bar to filter, or select **Reset filters** to start over.
+To rebuild without opening a browser, run `python3 scripts/photo_scan.py --build-dashboard`. This prints aggregate counts only. Both commands work locally. If the active plan has an unresolved operation, a partial pair or a different inventory, the rebuild stops before replacing the dashboard.
+
+With a journal, **Outstanding** opens first and includes **Review** and **Quarantine**. Unfinished rename, move and reunion proposals are included in Review. Quarantine counts proposed copies only. Completed counts files with verified path changes. A Live Photo whose still was renamed contributes two changed files and one reunited pair. Search either the original or the journal path and open a completed file to see both. Changes outside the pilot are invisible until independently verified. Browser deferrals remain tied to their original inventory and browser.
+
+Without a journal, select an action at the top to filter the file list. Select **Rename** to see the most common suffixes, or **Review** and a reason to investigate uncertain dates. The top totals and dropdown counts describe the full archive. Charts and result counts reflect the current filters. Click a chart bar to filter, or select **Reset filters** to start over.
 
 Open a row to compare paths, inspect recorded dates, and follow links to related files. **Duplicates** counts files in verified groups, including retained copies. **Live Photos** counts individual candidate files, including unresolved identifiers. **Reunite** counts proposed movie moves. Press Escape to close the details panel.
 

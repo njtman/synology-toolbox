@@ -1079,6 +1079,8 @@ def main():
                       help="Recompute proposals from the latest completed local inventory")
     mode.add_argument("--dashboard", action="store_true",
                       help="Build and open a private HTML review of the latest local snapshot")
+    mode.add_argument("--build-dashboard", action="store_true",
+                      help="Build the private dashboard locally and print only aggregate counts")
     mode.add_argument("--investigate", action="store_true",
                       help="Summarize date, destination and AAE exceptions from the latest local snapshot")
     mode.add_argument("--audit-folders", action="store_true",
@@ -1098,10 +1100,13 @@ def main():
             report = max(reports, key=lambda p: p.stat().st_mtime, default=None)
             if report is None:
                 raise ValueError("No local private report found")
-            if args.dashboard or args.investigate or args.audit_folders:
-                from photo_dashboard import latest_snapshot, render_dashboard
-                snapshot = latest_snapshot(report)
-                data = read_report(snapshot)
+            if args.dashboard or args.build_dashboard or args.investigate or args.audit_folders:
+                from photo_dashboard import dashboard_snapshot, latest_snapshot, render_dashboard
+                if args.dashboard or args.build_dashboard:
+                    snapshot, data = dashboard_snapshot(state, report)
+                else:
+                    snapshot = latest_snapshot(report)
+                    data = read_report(snapshot)
                 if args.investigate:
                     print(json.dumps(investigate(data), indent=2))
                     return 0
@@ -1112,6 +1117,10 @@ def main():
                     return 0
                 mismatches = audit_folders(data["files"], mobile)[1] if mobile else None
                 output = render_dashboard(snapshot, data, mismatches)
+                if args.build_dashboard:
+                    print(json.dumps(dict(files=len(data["files"]), journal="progress" in data,
+                                          **data.get("progress", {})), indent=2))
+                    return 0
                 print(f"Private dashboard: {output}")
                 subprocess.run(["/usr/bin/open", str(output)], check=True)
                 return 0
