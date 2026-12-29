@@ -52,6 +52,83 @@ class PilotTests(unittest.TestCase):
         pilot.record(db, "probe", **self.data["mount"])
         pilot.prepare(db, self.state, self.roots, limit)
 
+    def add_video(self, number, date="2021:02:10 12:00:00", suffix=""):
+        path = self.roots[1] / f"IMG_{number:04}{suffix}.MOV"
+        path.write_bytes(b"synthetic clip")
+        item = dict(path=str(path), root=1, ext="mov", action="review",
+                    sig=pilot.scan.signature(path.stat()),
+                    tags={"Keys:CreationDate": date} if date else {})
+        self.data["files"].append(item)
+        self.data["summary"]["files"] += 1
+        return item
+
+    def test_different_months_requires_every_clip_to_be_separate(self):
+        rows = self.data["files"]
+        for i in range(11):
+            self.add_video(i)
+        self.add_video(1, None, " (2)")
+        self.add_video(2, "2022:08:30 00:00:00", " (2)")
+        rows[3]["tags"]["Apple:ContentIdentifier"] = "same-id"
+        rows[15]["tags"]["Keys:ContentIdentifier"] = "same-id"
+        rows[4]["verified"] = True
+        rows[5]["partner"] = "pair"
+        rows[6]["tags"]["Apple:LivePhotoVideoIndex"] = 12
+        rows[19]["destination"] = str(self.month / "IMG_0007.MOV")
+        rows[20]["tags"]["QuickTime:CreateDate"] = "2022:01:01 12:00:00"
+        rows.append(dict(path=str(self.roots[1] / "IMG_0009 (2)O.aae"), ext="aae",
+                         root=1, action="review"))
+        rows.append(dict(path=str(self.month / "IMG_0010.xmp"), ext="xmp", root=0, action="review"))
+        self.data["summary"]["files"] = len(rows)
+        normal = list(pilot.candidates(self.data, self.roots))
+        extra = list(pilot.candidates(self.data, self.roots, different_months=True))
+        self.assertEqual([Path(m["source"]).name for m in normal], ["IMG_0011 (1).HEIC"])
+        self.assertEqual([Path(m["source"]).name for m in extra],
+                         ["IMG_0000 (1).HEIC", "IMG_0006 (1).HEIC"])
+
+    def test_different_months_clock_boundaries(self):
+        photo = self.data["files"][0]
+        photo["tags"] = {"ExifIFD:DateTimeOriginal": "2022:08:01 14:00:00+14:00"}
+        clip = self.add_video(0, "2022:07:31 09:59:55-14:00")
+        self.assertEqual(pilot.different_month_result(photo, [clip]), "near_month_boundary")
+        clip["tags"]["Keys:CreationDate"] = "2022:07:31 09:59:54-14:00"
+        self.assertEqual(pilot.different_month_result(photo, [clip]), "eligible")
+        clip["tags"]["QuickTime:CreateDate"] = "2022:07:31 20:00:00Z"
+        self.assertEqual(pilot.different_month_result(photo, [clip]), "near_month_boundary")
+        clip["tags"]["QuickTime:CreateDate"] = "2022:07:31 20:00:00"
+        self.assertIsNone(pilot.different_month_result(photo, [clip]))
+
+    def test_different_months_summary_prepare_apply_and_rollback(self):
+        clip = self.add_video(10)
+        self.add_video(11, "2022:07:31 23:59:00")
+        self.data["files"][11]["tags"] = {"ExifIFD:DateTimeOriginal": "2022:08:01 00:01:00"}
+        self.report.write_text(json.dumps(self.data))
+        with pilot.locked(self.state) as db:
+            pilot.prepare(db, self.state, self.roots, 10, single_writer=True)
+            pilot.execute(db, self.state, False, confirm)
+        with patch.object(pilot.scan, "check_share", side_effect=AssertionError), \
+                patch.object(pilot, "directory", side_effect=AssertionError):
+            self.assertEqual(pilot.offline_summary(self.state)["eligible_before_live_checks"], 0)
+            result = pilot.offline_summary(self.state, different_months=True)
+            self.assertEqual(result["different_months"], dict(assessed=2, previously_applied=0,
+                             remaining=1, held={"near_month_boundary": 1}))
+        with pilot.locked(self.state) as db:
+            pilot.prepare(db, self.state, self.roots, None, True, True, different_months=True)
+            plan = pilot.replay(db)[0]
+            self.assertTrue(plan["different_months"])
+            self.assertEqual(len(plan["moves"]), 1)
+            self.assertTrue(pilot.execute(db, self.state, False, confirm, per_file=True))
+        self.assertEqual(pilot.offline_summary(self.state)["previously_applied"], 11)
+        self.assertEqual(pilot.offline_summary(self.state, different_months=True)["different_months"]["remaining"], 0)
+        with pilot.locked(self.state) as db:
+            self.assertTrue(pilot.execute(db, self.state, True, confirm))
+            self.assertTrue(self.target.exists())
+            self.assertEqual(Path(clip["path"]).read_bytes(), b"synthetic clip")
+            Path(clip["path"]).write_bytes(b"changed")
+            before = pilot.last(db, "plan")
+            with self.assertRaisesRegex(ValueError, "same-number video changed"):
+                pilot.prepare(db, self.state, self.roots, None, True, True, different_months=True)
+            self.assertEqual(pilot.last(db, "plan"), before)
+
     def prepare_all(self, db):
         pilot.prepare(db, self.state, self.roots, 10, single_writer=True)
         pilot.execute(db, self.state, False, confirm)

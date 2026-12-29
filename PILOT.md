@@ -94,6 +94,26 @@ caffeinate -i python3 scripts/photo_pilot.py apply --per-file
 
 This mode checks the saved plan, journal, current inventory selection and mount before and after fresh approval. It skips the two full-plan file checks. It still verifies each file's identity, SHA-256, folder and destination immediately before the rename and verifies the resulting path and contents afterward. A problem later in the list can leave earlier files renamed. Keep other writers paused. If the journal contains any rename intent for the current plan, the option refuses to start. Use status and the ordinary recovery steps below.
 
+## 6. Reused camera numbers in different months
+
+After the independent renames finish, preview the additional group from the saved inventory.
+
+```sh
+python3 scripts/photo_pilot.py summary --different-months
+```
+
+Read `different_months.remaining` for the number of additional candidates before live checks. The preview reads only local state. Each photo must pass every original standalone check except the global video-number exclusion. A same-number sidecar, a shared folder, duplicate evidence or a photo asset identifier still blocks it. Every matching video must have a reliable capture month different from the photo's. Each recognized photo and video clock reading must differ by more than 28 hours and five seconds to allow for opposite timezone offsets and the scanner's companion window. A video already proposed for the photo's folder also blocks that photo. This is a conservative timing heuristic.
+
+With the same inventory, mount and paused writers, prepare only this group.
+
+```sh
+caffeinate -i python3 scripts/photo_pilot.py next --different-months --all
+```
+
+Preparation checks the matching videos' saved file signatures, verifies the previous plan, checks the selected photos and prints a private review list. It does not change archive files. If a video has changed, stop and investigate. The command may spend significant time verifying a large previous plan. No full inventory is needed.
+
+After reviewing the plan, use `caffeinate -i python3 scripts/photo_pilot.py apply --per-file` for a fresh single-writer all-files plan. The earlier approval does not carry forward. Only photos in this group are renamed. No videos or sidecars move. Standard status, interruption recovery and separate rollback still apply.
+
 ## If interrupted
 
 Keep the private journal at `~/Library/Application Support/SynologyPhotoScan/pilot.sqlite` and any SQLite companion files. Do not edit, relocate or delete them. Keep writers paused. Restore connectivity to the original mount and run status first. The tool stops on changed mount identity, changed files, an occupied reverse destination, two copies or neither path present. Stop for manual reconciliation if any check fails. Do not create a new plan to bypass a failed check.

@@ -164,11 +164,52 @@ def camera(stem):
     return match[1] if match else None
 
 
-def candidates(data, roots):
+def capture_clocks(item):
+    """Keep all recognized clock readings so a distant tag cannot hide a close one."""
+    clocks = []
+    for tag, value in item["tags"].items():
+        field = tag.split(":")[-1]
+        if field not in {"DateTimeOriginal", "CreationDate", "CreateDate"}:
+            continue
+        if field == "CreateDate" and not tag.startswith(("QuickTime:", "ExifIFD:")):
+            continue
+        stamp = scan.capture_time({"tags": {tag: value}})
+        if stamp is None or (stamp.utcoffset() is not None
+                             and abs(stamp.utcoffset().total_seconds()) > 14 * 3600):
+            return []
+        clocks.append(stamp.replace(tzinfo=None))
+    return clocks
+
+
+def different_month_result(photo, clips):
+    month = scan.capture_month(photo["tags"])
+    months = {scan.capture_month(clip["tags"]) for clip in clips}
+    if not month or None in months or month in months:
+        return None
+    if any(tag.split(":")[-1] in {"ContentIdentifier", "MediaGroupUUID", "StillImageTime"}
+           and value not in (None, "") for tag, value in photo["tags"].items()):
+        return "photo_identifier_or_live_marker"
+    clocks = capture_clocks(photo)
+    for clip in clips:
+        other = capture_clocks(clip)
+        if not clocks or not other:
+            return "unusable_clock"
+        # Even opposite 14-hour offsets must leave more than the scanner's
+        # five-second companion window. Never infer a zone from a folder.
+        if any(abs((a - b).total_seconds()) <= 28 * 3600 + 5 for a in clocks for b in other):
+            return "near_month_boundary"
+        if (clip.get("destination") and
+                scan.key(Path(clip["destination"]).parent) == scan.key(Path(photo["path"]).parent)):
+            return "video_projected_into_same_folder"
+    return "eligible"
+
+
+def candidates(data, roots, *, different_months=False, outcomes=None):
     files = data["files"]
     require(data["summary"]["files"] == len(files) and not data["summary"].get("offline")
             and not data["summary"]["errors"], "Expected complete original scan")
-    excluded = set()
+    sidecars = set()
+    videos = defaultdict(list)
     local = Counter()
     targets = Counter()
     for item in files:
@@ -176,8 +217,10 @@ def candidates(data, roots):
         require(item["root"] in (0, 1) and path.is_relative_to(roots[item["root"]])
                 and ".." not in path.parts, "Unexpected inventory root")
         number = camera(scan.companion_stem(item))
-        if item["ext"] in scan.SIDECARS | scan.VIDEOS:
-            excluded.add(number)
+        if item["ext"] in scan.SIDECARS:
+            sidecars.add(number)
+        if item["ext"] in scan.VIDEOS:
+            videos[number].append(item)
         local[scan.key(path.parent), number] += 1
         if item.get("destination"):
             targets[scan.key(item["destination"])] += 1
@@ -188,7 +231,10 @@ def candidates(data, roots):
             continue
         path = Path(item["path"])
         number = camera(path.stem)
-        if not number or number in excluded or local[scan.key(path.parent), number] != 1:
+        if not number or number in sidecars or local[scan.key(path.parent), number] != 1:
+            continue
+        clips = videos.get(number, ())
+        if bool(clips) != different_months:
             continue
         source = path.relative_to(roots[0])
         target = Path(item["destination"]).relative_to(roots[0])
@@ -199,6 +245,12 @@ def candidates(data, roots):
         if (targets[scan.key(item["destination"])] != 1 or not scan.capture_time(item, original_only=True)
                 or scan.capture_month(item["tags"]) != scan.folder_month(source.parent.parts)):
             continue
+        if different_months:
+            outcome = different_month_result(item, clips)
+            if outcome and outcomes is not None:
+                outcomes[outcome] += 1
+            if outcome != "eligible":
+                continue
         yield dict(source=str(source), target=str(target), sig=item["sig"], sha256=item.get("sha256"))
 
 
@@ -387,7 +439,7 @@ def exclusion_counts(files, roots, eligible):
                 other_folder_camera_number_only=number_only)
 
 
-def offline_summary(state, *, exclusions=False):
+def offline_summary(state, *, exclusions=False, different_months=False):
     require(state.is_dir(), "No local scan state")
     scan.check_state(state)
     journal = state / "pilot.sqlite"
@@ -405,11 +457,20 @@ def offline_summary(state, *, exclusions=False):
         require(data.get("mount") == plan["mount"], "Inventory differs from journal")
         roots = tuple(map(Path, plan["mount"]["roots"]))
         eligible = {m["source"] for m in candidates(data, roots)}
+        outcomes = Counter()
+        extra = set()
+        if different_months or completed - eligible:
+            extra = {m["source"] for m in candidates(data, roots, different_months=True, outcomes=outcomes)}
+            eligible.update(extra if different_months else extra & completed)
         require(completed <= eligible, "Journal disagrees with saved candidates")
         total = sum(item["action"] == "rename" for item in data["files"])
         result = dict(offline=True, original_rename_proposals=total, previously_applied=len(completed),
                       eligible_before_live_checks=len(eligible - completed),
                       outside_standalone_filter=total - len(eligible))
+        if different_months:
+            result["different_months"] = dict(assessed=sum(outcomes.values()),
+                previously_applied=len(extra & completed), remaining=len(extra - completed),
+                held={reason: n for reason, n in outcomes.items() if reason != "eligible"})
         if exclusions:
             details = exclusion_counts(data["files"], roots, eligible)
             require(sum(details["primary"].values()) == result["outside_standalone_filter"],
@@ -418,7 +479,26 @@ def offline_summary(state, *, exclusions=False):
         return result
 
 
-def prepare(db, state, roots, limit, single_writer=False, advance=False):
+def verify_video_evidence(files, selected, roots, device):
+    """Check the identity of each supporting video once, without streaming its contents."""
+    numbers = {camera(Path(move["source"]).stem) for move in selected}
+    clips = [item for item in files if item["ext"] in scan.VIDEOS
+             and camera(scan.companion_stem(item)) in numbers]
+    started = time.monotonic()
+    progress("Checking video metadata", 0, len(clips), started)
+    for n, clip in enumerate(clips, 1):
+        root = roots[clip["root"]]
+        path = Path(clip["path"]).relative_to(root)
+        with directory(root, path.parent.parts, device) as fd:
+            info = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+            require(stat.S_ISREG(info.st_mode) and info.st_dev == device
+                    and scan.signature(info) == tuple(clip["sig"]),
+                    "A same-number video changed since the scan. No new plan saved")
+        progress("Checking video metadata", n, len(clips), started)
+
+
+def prepare(db, state, roots, limit, single_writer=False, advance=False, different_months=False):
+    require(not different_months or advance, "Different-month renames require a follow-up plan")
     mount = identity(roots)
     if not single_writer:
         require(last(db, "probe")[1] == mount, "Exclusive mode requires a successful probe on this mount")
@@ -447,6 +527,14 @@ def prepare(db, state, roots, limit, single_writer=False, advance=False):
     maximum = 1000 if advance else 10
     require((advance and limit is None) or (limit is not None and 1 <= limit <= maximum),
             f"Choose between one and {maximum} renames")
+    print("Selecting independent renames from the local inventory.", flush=True)
+    eligible = [m for m in candidates(data, roots, different_months=different_months)
+                if m["source"] not in completed]
+    print(f"{len(completed)} previously applied · {len(eligible)} eligible before live checks")
+    selected = eligible[:limit]
+    require(selected, "No further independent renames in this inventory")
+    if different_months:
+        verify_video_evidence(data["files"], selected, roots, mount["share"][0])
     restored = {}
     if previous and report.parent.name == old["inventory"]:
         require(old["mount"] == mount, "Previous pilot used a different mount")
@@ -456,11 +544,6 @@ def prepare(db, state, roots, limit, single_writer=False, advance=False):
         if not checked:
             restored = {move["source"]: (move, sig) for move, sig in zip(old["moves"], sigs)}
     moves = []
-    print("Selecting independent renames from the local inventory.", flush=True)
-    eligible = [m for m in candidates(data, roots) if m["source"] not in completed]
-    print(f"{len(completed)} previously applied · {len(eligible)} eligible before live checks")
-    selected = eligible[:limit]
-    require(selected, "No further independent renames in this inventory")
     for field in ("source", "target"):
         require(len({scan.key(m[field]) for m in selected}) == len(selected),
                 "Duplicate source or destination in selected plan")
@@ -489,6 +572,8 @@ def prepare(db, state, roots, limit, single_writer=False, advance=False):
                 mode=mode)
     if parent:
         plan["parent"] = parent
+    if different_months:
+        plan["different_months"] = True
     if limit is None:
         plan["all_eligible"] = True
     record(db, "plan", plan=plan, digest=checksum(plan))
@@ -629,6 +714,8 @@ def previous_plan(db):
 
 
 def display(plan, order, reverse, state):
+    if plan.get("different_months"):
+        print("Photo renames only. Same-number videos have separate capture months in the saved scan.")
     if plan.get("mode") == "single-writer":
         print("Single-writer mode. A file created between the final check and rename could be overwritten.")
     else:
@@ -781,6 +868,9 @@ def main():
     sub.add_parser("previous", help="Select the preceding plan after reversing the current one")
     summary = sub.add_parser("summary", help="Show remaining rename counts offline without checking the share")
     summary.add_argument("--exclusions", action="store_true", help="Explain skipped rename proposals by cause")
+    for command in (follow, summary):
+        command.add_argument("--different-months", action="store_true",
+                             help="Check photos excluded only by same-number videos in different months")
     apply = sub.add_parser("apply")
     apply.add_argument("--per-file", action="store_true",
                        help="For an unstarted single-writer --all plan, verify each file at rename time")
@@ -794,7 +884,8 @@ def main():
     os.umask(0o077)
     state = Path.home() / "Library/Application Support/SynologyPhotoScan"
     if args.command == "summary":
-        print(json.dumps(offline_summary(state, exclusions=args.exclusions), indent=2))
+        print(json.dumps(offline_summary(state, exclusions=args.exclusions,
+                                         different_months=args.different_months), indent=2))
         return
     with locked(state) as db:
         if args.command in ("probe", "prepare"):
@@ -806,7 +897,8 @@ def main():
         elif args.command == "next":
             plan = replay(db)[0]
             prepare(db, state, verify_mount(plan), None if args.all else args.limit,
-                    single_writer=plan.get("mode") == "single-writer", advance=True)
+                    single_writer=plan.get("mode") == "single-writer", advance=True,
+                    different_months=args.different_months)
         elif args.command == "previous":
             previous_plan(db)
         elif args.command == "status":
