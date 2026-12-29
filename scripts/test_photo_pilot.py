@@ -112,7 +112,10 @@ class PilotTests(unittest.TestCase):
             self.assertEqual(result["different_months"], dict(assessed=2, previously_applied=0,
                              remaining=1, held={"near_month_boundary": 1}))
         with pilot.locked(self.state) as db:
-            pilot.prepare(db, self.state, self.roots, None, True, True, different_months=True)
+            with patch.object(pilot, "reconcile", side_effect=AssertionError), \
+                    patch.object(pilot, "file_info", wraps=pilot.file_info) as reads:
+                pilot.prepare(db, self.state, self.roots, None, True, True, different_months=True)
+                self.assertEqual([call.args[1] for call in reads.call_args_list], ["IMG_0010 (1).HEIC"])
             plan = pilot.replay(db)[0]
             self.assertTrue(plan["different_months"])
             self.assertEqual(len(plan["moves"]), 1)
@@ -128,6 +131,32 @@ class PilotTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "same-number video changed"):
                 pilot.prepare(db, self.state, self.roots, None, True, True, different_months=True)
             self.assertEqual(pilot.last(db, "plan"), before)
+
+    def test_cancelled_followup_can_retry_without_rechecking_completed_files(self):
+        with pilot.locked(self.state) as db:
+            pilot.prepare(db, self.state, self.roots, 10, single_writer=True)
+            pilot.execute(db, self.state, False, confirm)
+            prior = pilot.last(db, "plan")
+            with patch.object(pilot, "file_info", side_effect=KeyboardInterrupt), \
+                    self.assertRaises(KeyboardInterrupt):
+                pilot.prepare(db, self.state, self.roots, None, True, True)
+            self.assertEqual(pilot.last(db, "plan"), prior)
+        with pilot.locked(self.state) as db:
+            with patch.object(pilot, "file_info", wraps=pilot.file_info) as reads:
+                pilot.prepare(db, self.state, self.roots, None, True, True)
+                self.assertEqual(reads.call_count, 2)
+            self.assertEqual(pilot.replay(db)[0]["parent"], prior[0])
+            self.assertEqual(pilot.replay(db)[1], 0)
+
+    def test_completed_journal_requires_matching_file_identity(self):
+        with pilot.locked(self.state) as db:
+            pilot.prepare(db, self.state, self.roots, 1, single_writer=True)
+            pilot.execute(db, self.state, False, confirm)
+            index, event = pilot.last(db, "verified")
+            event["sig"][0] += 1
+            db.execute("UPDATE events SET payload=? WHERE id=?", (json.dumps(event), index))
+            with self.assertRaisesRegex(ValueError, "Completed file identity"):
+                pilot.prepare(db, self.state, self.roots, None, True, True)
 
     def prepare_all(self, db):
         pilot.prepare(db, self.state, self.roots, 10, single_writer=True)

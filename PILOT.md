@@ -65,7 +65,9 @@ If the completed renames look correct in Synology Photos and the original mount 
 python3 scripts/photo_pilot.py next --limit 100
 ```
 
-This command makes no archive changes. It inherits the prior roots and rename mode, checks the last plan against the share, excludes all previously completed plans in this chain and verifies up to 100 new candidates. It reports how many independent files passed the inventory filters before live checks. Other proposed renames may involve potential companions or need different handling. A new scan, a changed mount or a partially applied plan blocks continuation.
+This command makes no archive changes. It inherits the prior roots and rename mode, excludes completed plans in this chain and verifies up to 100 new candidates. It reports how many independent files passed the inventory filters before live checks. A new scan, a changed mount or a partially applied plan blocks continuation.
+
+For completed single-writer plans, preparation checks the local journal and recorded file identities without reading the completed photos again. This cannot detect later changes to those photos. Keep all other writers paused. To check the current plan against the share, run `status` before starting the next plan. Rolled-back plans still require live checks before reuse.
 
 Review the displayed paths. Run `python3 scripts/photo_pilot.py apply` separately to approve the exact plan, then `python3 scripts/photo_pilot.py status` to verify it. Each phase estimates its own remaining time. Check the results in Synology Photos before increasing the limit. The --limit option accepts up to 1,000 files, divided into groups of 100 with one initial approval. Each move has its own durable journal entry. A restart requires fresh confirmation for the remainder.
 
@@ -110,7 +112,7 @@ With the same inventory, mount and paused writers, prepare only this group.
 caffeinate -i python3 scripts/photo_pilot.py next --different-months --all
 ```
 
-Preparation checks the matching videos' saved file signatures, verifies the previous plan, checks the selected photos and prints a private review list. It does not change archive files. If a video has changed, stop and investigate. The command may spend significant time verifying a large previous plan. No full inventory is needed.
+Preparation checks the matching videos' saved file signatures, checks the selected photos and prints a private review list. It does not change archive files. If a video has changed, stop and investigate. No full inventory is needed. If preparation was interrupted before saving the new plan, repeat the same command. The new candidate checks restart.
 
 After reviewing the plan, use `caffeinate -i python3 scripts/photo_pilot.py apply --per-file` for a fresh single-writer all-files plan. The earlier approval does not carry forward. Only photos in this group are renamed. No videos or sidecars move. Standard status, interruption recovery and separate rollback still apply.
 

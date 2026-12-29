@@ -350,9 +350,11 @@ def progress(label, done, total, started):
 def completed_sources(db, ancestor, mount, inventory):
     completed = set()
     while ancestor:
-        earlier, done, pending, _ = replay(db, ancestor)
+        earlier, done, pending, sigs = replay(db, ancestor)
         require(earlier["mount"] == mount and earlier["inventory"] == inventory
                 and done == len(earlier["moves"]) and not pending, "Invalid earlier plan")
+        require(all(sig[:3] == move["sig"][:3] for move, sig in zip(earlier["moves"], sigs)),
+                "Completed file identity differs from the journaled plan")
         completed.update(m["source"] for m in earlier["moves"])
         ancestor = earlier.get("parent")
     return completed
@@ -505,6 +507,7 @@ def prepare(db, state, roots, limit, single_writer=False, advance=False, differe
     previous, _ = last(db, "plan")
     parent = None
     completed = set()
+    reuse_completed = False
     if advance:
         require(previous, "Complete a pilot first")
     if previous:
@@ -522,6 +525,10 @@ def prepare(db, state, roots, limit, single_writer=False, advance=False, differe
     if advance:
         require(report.parent.name == old["inventory"], "New inventory. Do not mix plan histories")
         completed = completed_sources(db, parent, mount, old["inventory"])
+        # A rollback still needs live signatures before reusing restored files.
+        reuse_completed = single_writer and count == len(old["moves"])
+        if reuse_completed:
+            print(f"Using journal for {count} completed renames. Skipping previous file reads.", flush=True)
     data = scan.read_report(report)
     require(data.get("mount") == mount, "Run a fresh scan with these exact roots and the updated scanner")
     maximum = 1000 if advance else 10
@@ -536,7 +543,7 @@ def prepare(db, state, roots, limit, single_writer=False, advance=False, differe
     if different_months:
         verify_video_evidence(data["files"], selected, roots, mount["share"][0])
     restored = {}
-    if previous and report.parent.name == old["inventory"]:
+    if previous and not reuse_completed and report.parent.name == old["inventory"]:
         require(old["mount"] == mount, "Previous pilot used a different mount")
         print("Checking the previous batch against the journal.", flush=True)
         _, checked, sigs = reconcile(db)
