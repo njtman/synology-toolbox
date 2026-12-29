@@ -992,6 +992,123 @@ with patch.object(pilot.scan, 'check_state'), patch.object(pilot.scan, 'check_sh
             pilot.prepare(db, self.state, self.roots, limit, True, True, video_moves=True)
         return self.roots[1] / "IMG_0020.MOV", self.month / "IMG_0020.MOV"
 
+    def test_medium_video_duration_bounds(self):
+        clip = self.add_video(20, "2022:08:13 00:00:00")
+        src = Path(clip["path"])
+        dst = self.month / src.name
+        clip.update(action="move", size=src.stat().st_size, destination=str(dst))
+        image = src.with_suffix(".jpg")
+        image.write_bytes(b"image")
+        self.data["files"].append(dict(path=str(image), root=1, ext="jpg", action="review",
+            sig=pilot.scan.signature(image.stat()), tags={}))
+        self.data["summary"]["files"] += 1
+        self.report.write_text(json.dumps(self.data))
+        with pilot.locked(self.state) as db:
+            pilot.prepare(db, self.state, self.roots, 1, single_writer=True)
+            pilot.execute(db, self.state, False, confirm)
+            for tags in ({"Duration":5}, {"Duration":10.1}, {"Duration":8, "StillImageTime":0}):
+                with patch("photo_video_metadata.inspect", return_value=tags):
+                    with self.assertRaisesRegex(ValueError, "No more eligible"):
+                        pilot.prepare(db, self.state, self.roots, 1, True, True, medium_videos=True)
+            with patch("photo_video_metadata.inspect", side_effect=[{"Duration":10}, {}]):
+                pilot.prepare(db, self.state, self.roots, 1, True, True, medium_videos=True)
+            pilot.execute(db, self.state, False, confirm)
+            self.assertTrue(dst.exists())
+            pilot.execute(db, self.state, True, confirm)
+            self.assertTrue(src.exists())
+            self.assertEqual(image.read_bytes(), b"image")
+
+    def test_clock_video_protects_destination(self):
+        clip = self.add_video(20, "2022:08:13 00:00:00")
+        src = Path(clip["path"])
+        dst = self.month / src.name
+        clip.update(action="move", size=src.stat().st_size, destination=str(dst))
+        image = self.month / "IMG_0020 (2).jpg"
+        image.write_bytes(b"image")
+        self.data["files"].append(dict(path=str(image), root=0, ext="jpg", action="keep",
+            sig=pilot.scan.signature(image.stat()), tags={"ExifIFD:DateTimeOriginal":"2022:08:22 00:00:00"}))
+        self.data["summary"]["files"] += 1
+        self.report.write_text(json.dumps(self.data))
+        with pilot.locked(self.state) as db:
+            pilot.prepare(db, self.state, self.roots, 1, single_writer=True)
+            pilot.execute(db, self.state, False, confirm)
+            pilot.prepare(db, self.state, self.roots, None, True, True, clock_videos=True)
+            extra = dst.with_suffix(".heic")
+            extra.touch()
+            with self.assertRaisesRegex(ValueError, "Unexpected source companion"):
+                pilot.execute(db, self.state, False, confirm)
+            extra.unlink()
+            pilot.execute(db, self.state, False, confirm)
+            self.assertTrue(dst.exists())
+            pilot.execute(db, self.state, True, confirm)
+            self.assertTrue(src.exists())
+            self.assertEqual(image.read_bytes(), b"image")
+
+    def test_long_video_only_with_unchanged_source_photo(self):
+        clip = self.add_video(20, "2022:08:13 00:00:00")
+        src = Path(clip["path"])
+        dst = self.month / src.name
+        clip.update(action="move", size=src.stat().st_size, destination=str(dst))
+        image = src.with_suffix(".jpg")
+        image.write_bytes(b"private image")
+        self.data["files"].append(dict(path=str(image), root=1, ext="jpg", action="review",
+            sig=pilot.scan.signature(image.stat()), tags={}))
+        self.data["summary"]["files"] += 1
+        self.report.write_text(json.dumps(self.data))
+        with pilot.locked(self.state) as db:
+            pilot.prepare(db, self.state, self.roots, 1, single_writer=True)
+            pilot.execute(db, self.state, False, confirm)
+            for tags in ({"Duration":10}, {"Duration":11, "StillImageTime":0}, {},
+                         {"Duration":15, "Track:Duration":3}):
+                with patch("photo_video_metadata.inspect", return_value=tags):
+                    with self.assertRaisesRegex(ValueError, "No more eligible"):
+                        pilot.prepare(db, self.state, self.roots, 1, True, True, long_videos=True)
+            with patch("photo_video_metadata.inspect", side_effect=[{"Duration":11}, {}]):
+                pilot.prepare(db, self.state, self.roots, 1, True, True, long_videos=True)
+            extra = src.with_suffix(".png")
+            extra.touch()
+            with self.assertRaisesRegex(ValueError, "Unexpected source companion"):
+                pilot.execute(db, self.state, False, confirm)
+            extra.unlink()
+            pilot.execute(db, self.state, False, confirm)
+            self.assertEqual(dst.read_bytes(), b"synthetic clip")
+            pilot.execute(db, self.state, True, confirm)
+            self.assertEqual(src.read_bytes(), b"synthetic clip")
+            with patch("photo_video_metadata.inspect", side_effect=[{"Duration":11}, {}]):
+                pilot.prepare(db, self.state, self.roots, 1, True, True, long_videos=True)
+            image.write_bytes(b"modified")
+            with self.assertRaisesRegex(ValueError, "Source image changed"):
+                pilot.execute(db, self.state, False, confirm)
+
+    def test_relocated_sidecar_video(self):
+        with pilot.locked(self.state) as db:
+            self.prepare_aae_pairs(db, None)
+            pilot.execute(db, self.state, False, confirm)
+            clip = next(i for i in self.data["files"] if i["path"].endswith("IMG_0004.MOV"))
+            src = Path(clip["path"])
+            dst = self.month.parent.parent / "2019/02" / src.name
+            dst.parent.mkdir(parents=True)
+            sidecar = self.month / "IMG_O0004.aae"
+            clip.update(action="move", size=src.stat().st_size, destination=str(dst))
+            self.report.write_text(json.dumps(self.data))
+            pilot.prepare(db, self.state, self.roots, None, True, True, relocated_sidecars=True)
+            plan = pilot.replay(db)[0]
+            self.assertTrue(plan["relocated_sidecars"])
+            self.assertEqual(len(plan["moves"]), 1)
+            new_edit = src.with_name("IMG_O0004.aae")
+            new_edit.touch()
+            with self.assertRaisesRegex(ValueError, "Possible live video companion"):
+                pilot.execute(db, self.state, False, confirm)
+            new_edit.unlink()
+            with patch.object(pilot, "file_info", wraps=pilot.file_info) as reads:
+                pilot.execute(db, self.state, False, confirm)
+                self.assertEqual(reads.call_count, 2)
+            self.assertEqual(dst.read_bytes(), b"synthetic clip")
+            self.assertTrue(sidecar.exists())
+            pilot.execute(db, self.state, True, confirm)
+            self.assertEqual(src.read_bytes(), b"synthetic clip")
+            self.assertTrue(sidecar.exists())
+
     def test_video_pilot_bulk_history_and_reads(self):
         with pilot.locked(self.state) as db:
             src, dst = self.start_videos(db)

@@ -36,6 +36,7 @@ def journal_projection(db, inventory, data):
     originals = {f["path"]: f for f in files}
     pilot.require(len(originals) == len(files), "Duplicate inventory paths")
     locations, operations, signatures = {}, {}, {}
+    paired_photos = {}
     counts = Counter()
     while True:
         pilot.require(plan["mount"] == mount and plan["inventory"] == inventory and not pending,
@@ -55,6 +56,7 @@ def journal_projection(db, inventory, data):
                 operation = "videos"
             elif plan.get("paired") and i % 2:
                 operation = "sidecars"
+                paired_photos[dst] = str(Path(mount["roots"][0]) / plan["moves"][i-1]["target"])
             else:
                 operation = "renames"
             locations[src] = dst
@@ -95,8 +97,50 @@ def journal_projection(db, inventory, data):
         current.add(name)
         totals[item["action"]] += 1
         rows.append(item)
-    updated = dict(data, files=rows, original_files=files, progress=dict(operations=counts, totals=totals))
+    updated = dict(data, files=rows, original_files=files, paired_photos=paired_photos, progress=dict(operations=counts, totals=totals))
     return updated
+
+
+def reconcile_purge(data, log):
+    """Apply only verified, paired receipts for this inventory to the dashboard."""
+    if log.is_symlink():
+        raise ValueError("Linked purge log")
+    if not log.exists():
+        return data
+    files = data["files"]
+    lookup = {item["path"]: item for item in files}
+    removed = set()
+    pending = None
+    with log.open() as stream:
+        for line in stream:
+            entry = json.loads(line)
+            source, keeper = entry["source"], entry["keeper"]
+            pair = (source, keeper, entry["sha256"], entry["size"])
+            if entry["event"] == "intent" and pending is None:
+                pending = pair
+                continue
+            if entry["event"] != "verified" or pending != pair or source in removed:
+                raise ValueError("Inconsistent purge log")
+            a, b = lookup.get(source), lookup.get(keeper)
+            if not (a and b and a["action"] == "quarantine" and a.get("retained") == keeper
+                    and b["action"] != "quarantine" and a.get("verified") and b.get("verified")
+                    and a["sha256"] == b["sha256"] == entry["sha256"]
+                    and a["size"] == b["size"] == entry["size"]):
+                raise ValueError("Purge log does not match inventory")
+            removed.add(source)
+            pending = None
+    if pending or not removed:
+        raise ValueError("Incomplete purge log")
+    active = [dict(item, inventory_index=i) for i, item in enumerate(files)
+              if item["path"] not in removed]
+    hashes = Counter(item["sha256"] for item in active if item.get("verified"))
+    for item in active:
+        if item.get("verified") and hashes[item["sha256"]] == 1:
+            item["verified"] = False
+    purge = dict(removed=len(removed), bytes=sum(lookup[path]["size"] for path in removed),
+                 groups=sum(n > 1 for n in hashes.values()))
+    return dict(data, files=active, progress=dict(data["progress"], purge=purge,
+                totals=Counter(item["action"] for item in active)))
 
 
 def dashboard_snapshot(state, report):
@@ -111,7 +155,8 @@ def dashboard_snapshot(state, report):
             with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True)) as db:
                 if db.execute("SELECT 1 FROM events WHERE kind='plan' LIMIT 1").fetchone():
                     data = scan.read_report(report)
-                    return report, journal_projection(db, report.parent.name, data)
+                    projected = journal_projection(db, report.parent.name, data)
+                    return report, reconcile_purge(projected, state / "purge-147.jsonl")
     snapshot = latest_snapshot(report)
     return snapshot, scan.read_report(snapshot)
 
@@ -119,14 +164,14 @@ def dashboard_snapshot(state, report):
 def dashboard_data(data):
     summary = data["summary"]
     files = data["files"]
-    if len(files) != summary["files"]:
+    if len(files) + data.get("progress", {}).get("purge", {}).get("removed", 0) != summary["files"]:
         raise ValueError("Inventory count mismatch")
     groups = {}
     rows = []
     for item in files:
         row = {name: item[name] for name in (
             "path", "root", "size", "ext", "month", "action", "destination",
-            "original_path", "operation", "reasons", "related", "retained", "partner", "preserved_suffix", "association"
+            "inventory_index", "original_path", "operation", "reasons", "related", "retained", "partner", "preserved_suffix", "association"
         ) if item.get(name) is not None}
         if item.get("verified"):
             row["group"] = groups.setdefault(item["sha256"], len(groups) + 1)

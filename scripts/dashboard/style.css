@@ -141,3 +141,5 @@ body:has(dialog[open]) { overflow:hidden }
   #milestones,.reconciled #actions { grid-template-columns:repeat(2,1fr) }
   #milestones { padding:16px }
 }
+
+#purge { margin: 12px 0; padding: 14px 18px; background: #e5f6ef; color: #16513c; border-radius: 12px; line-height: 1.6; }

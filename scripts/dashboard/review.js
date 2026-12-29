@@ -4,6 +4,7 @@ const snapshot = JSON.parse(byId("data").textContent);
 const audit = JSON.parse(byId("audit").textContent);
 byId("data").remove();
 const files = snapshot.files;
+const inventoryRows = new Map(files.map((file, i) => [file.inventory_index ?? i, file]));
 const journal = snapshot.progress;
 const operations = {renames:"Photo renames", videos:"Standalone videos", sidecars:"AAE relocations",
   live_pairs:"Live Photos reunited", live_stills:"Live Photo still renames"};
@@ -66,7 +67,7 @@ function loadDecisions() {
   try {
     const saved = JSON.parse(localStorage.getItem(storageKey) || "[]");
     deferred = new Set(saved.filter(i => Number.isInteger(i) &&
-      (files[i]?.action === "review" || files[i]?.association)));
+      (inventoryRows.get(i)?.action === "review" || inventoryRows.get(i)?.association)));
     persistent = true;
   } catch {
     persistent = false;
@@ -94,7 +95,7 @@ function storageMessage() {
 }
 
 function updateQueue() {
-  const held = [...deferred].filter(i => files[i].action === "review").length;
+  const held = [...deferred].filter(i => inventoryRows.get(i).action === "review").length;
   const pending = (totals.get("review")?.count || 0) - held;
   const scope = byId("scope");
   scope.options[0].text = "Pending · " + number(pending);
@@ -146,7 +147,7 @@ function suffixOf(name) {
 
 let totalSize = 0;
 for (const [index, file] of files.entries()) {
-  file.index = index;
+  file.index = file.inventory_index ?? index;
   file.mismatch = audit?.[index];
   pathIndex.set(file.path, file);
   totalSize += file.size;
@@ -192,12 +193,20 @@ if (journal) {
     add(cell, "strong", number(journal.operations[key] || 0));
     add(cell, "small", label);
   }
-  document.querySelector("footer").textContent = "Paths reflect the saved inventory and completed pilot operations. Changes made outside the pilot are not visible here.";
+  if (journal.purge) {
+    const {removed, bytes: size, groups} = journal.purge;
+    const result = byId("purge");
+    result.hidden = false;
+    add(result, "strong", number(removed) + " duplicate copies removed · " + bytes(size));
+    add(result, "div", "SHA-256 verified after removal for every retained copy. " +
+      number(groups) + " duplicate groups remain in the saved inventory.");
+  }
+  document.querySelector("footer").textContent = "Offline totals reflect the saved inventory and logged changes. Later uploads and unlogged changes are excluded.";
 }
 const views = {
   ...(journal ? {outstanding: ["Outstanding", f => ["review","quarantine"].includes(f.action)]} : {}),
   all: ["All files", () => true],
-  duplicates: ["Duplicates", f => Boolean(f.group)],
+  duplicates: [journal?.purge ? "Remaining duplicates" : "Duplicates", f => Boolean(f.group)],
   live: ["Live Photos", f => f.live]
 };
 if (audit) views.folders = ["Folder mismatches", f => Boolean(f.mismatch)];

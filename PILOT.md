@@ -246,3 +246,33 @@ Run `python3 scripts/photo_pilot.py apply` only after checking the plan and the 
 Test `python3 scripts/photo_pilot.py rollback` and `python3 scripts/photo_pilot.py status`. Check for zero complete and zero partial pairs and both original paths restored. Leave the reversed pilot selected for the next preparation. The next batch can use `next --live-photos --limit 10`. The limit counts pairs. For a fresh `--all` plan, review the private path list and use `apply --per-file` to check each pair at execution time.
 
 The still rename and MOV relocation are separate journaled operations. Rollback returns the MOV first. If interrupted, run `status` and stop on any failed reconciliation. After a successful status check, use ordinary `apply` to finish forward work or `rollback` to reverse the completed portion of this plan. Finish an interrupted rollback with `rollback`.
+
+### Investigate held standalone videos
+
+Run `python3 scripts/photo_video_holds.py` from the repository root. This reads the local inventory, journal and available purge receipts. It prints aggregate counts only. Each video has one primary outcome. Evidence, missing-clock formats and name matches can overlap. A journaled sidecar indicates a completed relocation, without proving ownership. Clock separation uses every recognized reading and allows 28 hours plus five seconds for timezone uncertainty. This diagnostic never changes move eligibility or reads the mounted archive.
+
+For videos held solely by relocated sidecars, `relocated_sidecar_checks` follows the paired photo in the operation journal. The `all_separated` count requires a different capture month and separated clocks for every matching photo, including other photos sharing the camera number. It is a diagnostic count only.
+
+### Move videos held only by relocated sidecars
+
+Keep writers paused. Run `python3 scripts/photo_pilot.py next --relocated-sidecars --limit 1` to prepare one video. The selector uses the journaled pairs and all matching photo clocks described above. It excludes ordinary video candidates. Review the paths, then use `caffeinate -i python3 scripts/photo_pilot.py apply` and `python3 scripts/photo_pilot.py status`. The standard video verification and rollback commands apply. Only the video moves. For the remaining batch replace `--limit 1` with `--all` after checking the pilot. Live checks can stop the batch if new companions appear.
+
+The `missing_companion_details` section covers source-companion holds whose primary outcome is a missing clock. Each distribution counts videos once. For suffix-only matches, it compares the proposed video basename with the source image basenames and counts remaining source videos sharing that normalized stem. A suffix difference alone cannot rule out a companion. These results never authorize moves.
+
+### Targeted companion metadata check
+
+`python3 scripts/photo_video_metadata.py` reads the mounted share. It is scoped to the current 96 missing-clock source holds and 93 distinct candidate stills. A changed cohort size or mismatched mount stops the run. It checks file signatures and uses ExifTool to inspect selected fields, including embedded video metadata. Output contains aggregate counts only. The routine does not persist metadata or change eligibility. Duration buckets and dimension differences are descriptive. Missing markers do not rule out an association, and a software tag alone cannot establish provenance.
+
+### Pilot a longer video held by an undated source image
+
+With uploads and other writers paused, use `python3 scripts/photo_pilot.py next --long-videos --limit 1`. This reads current metadata until one candidate passes. Every duration reported must exceed 10 seconds. The pilot rejects known Live Photo markers, additional links and unexpected source companions. An image can still be related despite these checks. Only the video moves. The matching images remain in Other.
+
+Review the prepared paths with `python3 scripts/photo_pilot.py status` and approve with `caffeinate -i python3 scripts/photo_pilot.py apply`. Verify status and playback before preparing more. After a successful pilot, replace `--limit 1` with `--all` to prepare the remaining qualifying videos. The original duration count is an upper bound. The usual video SHA-256 checks and rollback apply.
+
+### Remaining standalone video groups
+
+Use one mode at a time with writers paused. Prepare one with `python3 scripts/photo_pilot.py next --medium-videos --limit 1`. This requires every reported duration to be over five and at most ten seconds, with the same metadata and source image checks as the longer videos. Duration and absent markers cannot prove ownership.
+
+Use `--clock-videos` separately for videos whose known companion clocks are all more than 28 hours and five seconds apart from the video clocks. A destination image with the exact proposed stem blocks this mode. Both folders are checked for unexpected or changed companion images. Keep the distinct image names intact during later rename work.
+
+For each group review paths, approve with `caffeinate -i python3 scripts/photo_pilot.py apply` and check `python3 scripts/photo_pilot.py status`. Check playback before preparing more with the same mode and `--all`. Only videos move. Standard SHA-256 and rollback procedures apply.

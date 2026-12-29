@@ -610,7 +610,7 @@ def sidecar_breakdown(files, cases, details, supporting=None, eligible_pairs=Non
     return result
 
 
-def video_move_preview(files, roots, locations, choices=None):
+def video_move_preview(files, roots, locations, choices=None, *, held_paths=None):
     """Estimate standalone moves using journaled paths and the saved inventory only."""
     mobile, other = roots
     occupied, companions, edits, source_stems = set(), set(), set(), set()
@@ -645,24 +645,24 @@ def video_move_preview(files, roots, locations, choices=None):
         if (not src.is_relative_to(other) or not dst.is_relative_to(mobile)
                 or ".." in src.parts + dst.parts or src.suffix.lower()[1:] != item["ext"]
                 or dst.name != (src.name if item.get("preserved_suffix") else clean)):
-            holds["unexpected_path"] += 1
+            reason = "unexpected_path"
         elif not month or month != scan.folder_month(dst.parent.relative_to(mobile).parts):
-            holds["uncertain_or_mismatched_month"] += 1
+            reason = "uncertain_or_mismatched_month"
         elif item.get("verified") or item.get("retained"):
-            holds["duplicate_group"] += 1
+            reason = "duplicate_group"
         elif (item.get("reasons") or any(item.get(k) for k in
                 ("partner", "related", "association", "still_image_time"))
                 or any(k.split(":")[-1] in {"ContentIdentifier", "MediaGroupUUID", "StillImageTime"}
                        and v not in (None, "") for k, v in item["tags"].items())):
-            holds["linked_or_held"] += 1
+            reason = "linked_or_held"
         elif scan.key(dst) in occupied or reserved[scan.key(dst)] != 1:
-            holds["destination_conflict"] += 1
+            reason = "destination_conflict"
         elif (scan.key(dst.parent), number or scan.key(dst.stem)) in companions:
-            holds["possible_destination_companion"] += 1
+            reason = "possible_destination_companion"
         elif (scan.key(src.parent), scan.key(Path(clean).stem)) in source_stems:
-            holds["possible_source_companion"] += 1
+            reason = "possible_source_companion"
         elif number in edits:
-            holds["sidecar_number"] += 1
+            reason = "sidecar_number"
         else:
             if choices is not None:
                 choices.append(item)
@@ -671,6 +671,10 @@ def video_move_preview(files, roots, locations, choices=None):
             largest = max(largest, item["size"])
             names["preserve_suffix" if item.get("preserved_suffix") else
                   "unchanged" if src.name == dst.name else "remove_suffix"] += 1
+            continue
+        holds[reason] += 1
+        if held_paths is not None:
+            held_paths[item["path"]] = reason
     return dict(previously_applied=applied, assessed=sum(formats.values()), by_extension=formats, held=holds,
                 passed_offline=passed, passed_names=names, passed_bytes=size, largest_passed_bytes=largest)
 
@@ -1121,6 +1125,26 @@ def video_paths(move):
     return src, dst
 
 
+def check_companion_images(fd, src, expected):
+    """Allow only the exact stills recorded for this folder."""
+    stem = scan.COPY.sub("", scan.key(src.stem))
+    number = camera(src.stem)
+    found = set()
+    for name in os.listdir(fd):
+        ext = Path(name).suffix[1:].lower()
+        if ext not in scan.PHOTOS | scan.SIDECARS:
+            continue
+        other = scan.companion_stem(dict(path=name, ext=ext))
+        if scan.COPY.sub("", other) != stem and not (number and camera(other) == number):
+            continue
+        require(name in expected and ext in scan.PHOTOS, "Unexpected source companion")
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        require(stat.S_ISREG(info.st_mode) and list(scan.signature(info)) == expected[name],
+                "Source image changed")
+        found.add(name)
+    require(found == set(expected), "Missing source image")
+
+
 @contextmanager
 def video_dirs(plan, move, initial=False, companions=None):
     src, dst = video_paths(move)
@@ -1135,6 +1159,13 @@ def video_dirs(plan, move, initial=False, companions=None):
         if companions is not None:
             # Only media companions are cached. Check both actual video names live.
             for fd, folder, path in zip((a, b), folders, (src, dst)):
+                if plan.get("clock_videos"):
+                    check_companion_images(fd, path, move["source_images" if fd == a else "destination_images"])
+                    continue
+                if fd == a and (plan.get("long_videos") or plan.get("medium_videos")):
+                    require(move.get("source_images"), "Missing source evidence")
+                    check_companion_images(a, src, move["source_images"])
+                    continue
                 if folder not in companions:
                     stems = set()
                     for name in os.listdir(fd):
@@ -1146,7 +1177,7 @@ def video_dirs(plan, move, initial=False, companions=None):
                 stems, numbers = companions[folder]
                 number = camera(path.stem)
                 require(scan.COPY.sub("", scan.key(path.stem)) not in stems
-                        and not (fd == b and number and number in numbers),
+                        and not ((fd == b or plan.get("relocated_sidecars")) and number and number in numbers),
                         "Possible live video companion")
         yield a, b
 
@@ -1172,13 +1203,27 @@ def video_state(plan, move, a, b, *, read=False, tick=None):
     return moved, sig
 
 
-def prepare_videos(db, state, mount, parent, report, data, locations, limit, restored):
+def prepare_videos(db, state, mount, parent, report, data, locations, limit, restored, relocated_sidecars=False, long_videos=False,
+            medium_videos=False, clock_videos=False):
     mobile, other = map(Path, mount["roots"])
     require(data["summary"]["complete"] and not data["summary"].get("offline")
             and not data["summary"]["errors"] and len(data["files"]) == data["summary"]["files"],
             "Expected complete original video inventory")
     choices = []
-    video_move_preview(data["files"], (mobile, other), locations, choices)
+    if relocated_sidecars or long_videos or medium_videos or clock_videos:
+        import photo_dashboard as dashboard
+        import photo_video_holds as holds
+        projected = dashboard.journal_projection(db, report.parent.name, data)
+        current = dashboard.reconcile_purge(projected, state / "purge-147.jsonl")
+        if clock_videos:
+            holds.diagnose(current, clock_videos=choices)
+        elif long_videos or medium_videos:
+            import photo_video_metadata as metadata
+            choices = metadata.long_candidates(current, limit, medium=medium_videos)
+        else:
+            holds.diagnose(current, separated_videos=choices)
+    else:
+        video_move_preview(data["files"], (mobile, other), locations, choices)
     choices.sort(key=lambda x: (Path(x["path"]).name != Path(x["destination"]).name,
                                 x["size"], x["path"]))
     require(choices, "No more eligible videos")
@@ -1186,6 +1231,14 @@ def prepare_videos(db, state, mount, parent, report, data, locations, limit, res
     moves = []
     plan = dict(video_moves=True, mount=mount, inventory=report.parent.name, parent=parent,
                 mode="single-writer", moves=moves, nonce=secrets.token_hex(12), all_eligible=limit is None)
+    if long_videos:
+        plan["long_videos"] = True
+    if medium_videos:
+        plan["medium_videos"] = True
+    if clock_videos:
+        plan["clock_videos"] = True
+    if relocated_sidecars:
+        plan["relocated_sidecars"] = True
     selected = choices[:limit]
     started = time.monotonic()
     companions = {}
@@ -1195,6 +1248,11 @@ def prepare_videos(db, state, mount, parent, report, data, locations, limit, res
         dst = str(Path(item["destination"]).relative_to(mobile))
         move = dict(source=src, target=dst, month=scan.capture_month(item["tags"]),
                     sig=item["sig"], sha256=item.get("sha256"))
+        if clock_videos:
+            move["destination_images"] = item["destination_images"]
+            require(item["source_images"] or item["destination_images"], "Missing clock evidence")
+        if long_videos or medium_videos or clock_videos:
+            move["source_images"] = item["source_images"]
         require(item["size"] == move["sig"][1] > 0, "Invalid inventoried video size")
         with video_dirs(plan, move, initial=True, companions=companions) as (a, b):
             if src in restored:
@@ -1261,7 +1319,12 @@ def execute_videos(db, plan, order, reverse, sigs):
 
 
 def prepare(db, state, roots, limit, single_writer=False, advance=False, different_months=False,
-            aae_elsewhere=False, paired=False, separated_clocks=False, video_moves=False, live_photos=False):
+            aae_elsewhere=False, paired=False, separated_clocks=False, video_moves=False, live_photos=False,
+            relocated_sidecars=False, long_videos=False,
+            medium_videos=False, clock_videos=False):
+    modes = (video_moves, relocated_sidecars, long_videos, medium_videos, clock_videos)
+    require(sum(modes) <= 1, "Choose one video mode")
+    video_moves = any(modes)
     require(not live_photos or (advance and single_writer and not
             (video_moves or paired or separated_clocks or different_months or aae_elsewhere)),
             "Live Photos require a separate single-writer follow-up plan")
@@ -1318,7 +1381,8 @@ def prepare(db, state, roots, limit, single_writer=False, advance=False, differe
         restored = {}
         if old.get("video_moves") and not count:
             restored = {m["source"]: (m, sig) for m, sig in zip(old["moves"], replay(db)[3])}
-        return prepare_videos(db, state, mount, parent, report, data, locations, limit, restored)
+        return prepare_videos(db, state, mount, parent, report, data, locations, limit, restored, relocated_sidecars, long_videos,
+                              medium_videos, clock_videos)
     aae_sources = None
     if aae_elsewhere or paired:
         import photo_aae as aae
@@ -1577,6 +1641,14 @@ def display(plan, order, reverse, state):
         print("A still with no listed rename stays in place. A pair can be interrupted between operations.")
     if plan.get("video_moves"):
         size = sum(plan["moves"][i]["sig"][1] for i in order)
+        if plan.get("medium_videos"):
+            print("Over 5 through 10 seconds. Undated images stay in Other. Ownership remains uncertain.")
+        if plan.get("clock_videos"):
+            print("Camera numbers overlap but recorded clocks differ by over 28 hours and 5 seconds. Stills stay in place.")
+        if plan.get("long_videos"):
+            print("Over 10 seconds. Potential companion images stay in Other. Ownership remains uncertain.")
+        if plan.get("relocated_sidecars"):
+            print("Relocated AAE sidecars · matching photos have separated capture times.")
         print(f"Standalone video moves · {len(order)} videos · {size:,} bytes. SHA-256 before and after each move.")
     if plan.get("paired"):
         print("Paired changes. Timing suggests ownership but cannot establish it. Both files will be checked.")
@@ -1794,6 +1866,14 @@ def main():
         if command is follow:
             group.add_argument("--live-photos", action="store_true",
                                help="Reunite Live Photos and clean both names when free (limit counts pairs)")
+            group.add_argument("--medium-videos", action="store_true",
+                               help="Videos over 5 through 10 seconds with undated source images")
+            group.add_argument("--clock-videos", action="store_true",
+                               help="Videos with separated companion clocks and distinct destination stems")
+            group.add_argument("--long-videos", action="store_true",
+                               help="Videos over 10 seconds held by undated source images, with fresh metadata checks")
+            group.add_argument("--relocated-sidecars", action="store_true",
+                               help="Only videos held by relocated AAE files with separated photo clocks")
             group.add_argument("--video-moves", action="store_true",
                                help="Move standalone videos from Other into existing capture-month folders")
             group.add_argument("--aae-pairs", action="store_true",
@@ -1831,12 +1911,14 @@ def main():
                 prepare(db, state, roots, args.limit, single_writer=args.single_writer)
         elif args.command == "next":
             plan = replay(db)[0]
-            limit = args.limit if args.limit is not None else (1 if args.aae_pairs or args.video_moves or args.live_photos else 100)
+            limit = args.limit if args.limit is not None else (1 if args.aae_pairs or args.video_moves or args.relocated_sidecars or args.long_videos or args.medium_videos or args.clock_videos or args.live_photos else 100)
             prepare(db, state, verify_mount(plan), None if args.all else limit,
                     single_writer=plan.get("mode") == "single-writer", advance=True,
                     different_months=args.different_months, aae_elsewhere=args.aae_elsewhere,
                     paired=args.aae_pairs, separated_clocks=args.separated_clocks,
-                    video_moves=args.video_moves, live_photos=args.live_photos)
+                    video_moves=args.video_moves, live_photos=args.live_photos,
+                    relocated_sidecars=args.relocated_sidecars, long_videos=args.long_videos,
+                    medium_videos=args.medium_videos, clock_videos=args.clock_videos)
         elif args.command == "previous":
             previous_plan(db)
         elif args.command == "status":

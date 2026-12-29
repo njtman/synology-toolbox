@@ -58,3 +58,27 @@ class DashboardTests(unittest.TestCase):
             report = Path(tmp) / "private.json"
             report.touch()
             self.assertEqual(latest_snapshot(report), report)
+
+    def test_purge_requires_matching_receipts_and_preserves_indexes(self):
+        from photo_dashboard import reconcile_purge
+        common = dict(verified=True, sha256="abc", size=10)
+        data = dict(progress={}, files=[
+            dict(common, path="copy", action="quarantine", retained="original"),
+            dict(common, path="original", action="keep")])
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "log"
+            def event(kind, digest="abc"):
+                return json.dumps(dict(event=kind, source="copy", keeper="original",
+                                       sha256=digest, size=10)) + "\n"
+            valid = event("intent") + event("verified")
+            for invalid in [event("intent"), event("verified"), valid * 2,
+                            event("intent", "bad") + event("verified", "bad")]:
+                log.write_text(invalid)
+                with self.assertRaises(ValueError):
+                    reconcile_purge(data, log)
+            log.write_text(valid)
+            result = reconcile_purge(data, log)
+            self.assertEqual(result["progress"]["purge"], dict(removed=1, bytes=10, groups=0))
+            self.assertEqual(result["files"][0]["inventory_index"], 1)
+            self.assertFalse(result["files"][0]["verified"])
+            self.assertEqual(len(data["files"]), 2)
