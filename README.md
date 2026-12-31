@@ -85,9 +85,9 @@ Run the synthetic checks with `make test-previews`.
 
 ## Development
 
-Run `make test` for the one-folder cleanup workflow and dashboard. The tests use disposable files on macOS and require Python and Node.js. The ExifTool integration test runs when ExifTool is installed.
+Run `make test` for the one-folder cleanup workflow and dashboard. The tests use disposable files and require Python and Node.js. The ExifTool integration test runs when ExifTool is installed.
 
-Use `make test-previews` for browser automation changes. CI runs both suites with `make test-all`.
+Use `make test-previews` for browser automation changes. GitHub Actions runs both suites on Ubuntu with `make test-all`. The exclusive rename integration test uses the macOS API and skips automatically on Ubuntu. Run `make test` locally on macOS to include it.
 
 The cleanup CLI is in [photo_cleanup.py](scripts/photo_cleanup.py). [cleanup_plan.py](scripts/cleanup_plan.py) selects candidates, [photo_metadata.py](scripts/photo_metadata.py) matches Live Photos, [photo_files.py](scripts/photo_files.py) verifies files, and [cleanup.html](scripts/dashboard/cleanup.html) renders the local report. Browser workflows live in [skills/codex](skills/codex/).
 

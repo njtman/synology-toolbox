@@ -4,7 +4,7 @@ permissions:
   contents: read
 jobs:
   synthetic:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -15,5 +15,5 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: brew install exiftool
+      - run: sudo apt-get update && sudo apt-get install -y libimage-exiftool-perl
       - run: make test-all
