@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Photo cleanup · Synology Toolbox</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f9;color:#162e43;font:15px/1.5 system-ui}
+main{max-width:1100px;margin:auto;padding:36px 5%}header{border-top:4px solid #168074;padding-top:18px}
+small{font-size:12px;text-transform:uppercase;letter-spacing:.1em;font-weight:650;color:#476279}
+h1{font-size:clamp(28px,4vw,42px);letter-spacing:-.04em;margin:12px 0 0}
+p{margin:6px 0 16px;color:#475f75;overflow-wrap:anywhere}
+nav,.tools,footer{display:flex;gap:10px;flex-wrap:wrap;margin:20px 0;align-items:center}
+button,input,select,details{padding:10px 14px;background:white;color:inherit;border:1px solid #cfdae4;border-radius:9px;font:inherit}
+button,summary,select{cursor:pointer}button:hover{border-color:#148073}button:disabled{opacity:.45}
+nav button{flex:1;text-align:left;min-width:110px}strong{display:block;font-size:25px}
+[aria-pressed=true]{background:#13394a;color:white}input{flex:1;min-width:150px}
+code{display:block;overflow-wrap:anywhere;padding:12px;background:#edf3f6;margin:8px 0}
+article{padding:16px;background:white;border-bottom:1px solid #dae3eb}
+article:first-child{border-radius:10px 10px 0 0}b{color:#12695f}article[data-state=held] b{color:#935621}
+.path{display:grid;grid-template-columns:1fr 24px 1fr;gap:8px;font:13px/1.6 ui-monospace,monospace;margin-top:8px}
+span{overflow-wrap:anywhere;white-space:pre-wrap}footer{justify-content:space-between}
+@media(max-width:600px){.path{display:block}.path span{display:block}}
+</style>
+<main>
+<header><small id="label"></small><h1>Photo cleanup</h1><p id="scope"></p></header>
+<details open><summary>How to use this review</summary>
+<p>Each group is one photo or Live Photo. Held groups stay untouched. Filters only change this view.
+Run commands in Terminal from the repository. Apply processes all eligible groups, including restored groups.
+Verify your backup and pause uploads first. Rollback reverses this run's started changes.</p>
+<code id="apply"></code><code id="undo"></code>
+<p>This local snapshot reflects the journal when generated. Reopen with the review command for updated results. An interrupted group may be partially moved.</p>
+</details>
+<nav id="tabs"></nav>
+<div class="tools"><input type="search" placeholder="Find a path or reason" aria-label="Search" id="query">
+<select aria-label="Group type" id="kind"><option value="">All types</option><option>Rename</option><option>Live Photo</option></select></div>
+<section id="rows"></section>
+<footer><button id="prev">Previous</button><span id="range" aria-live="polite"></span><button id="next">Next</button></footer>
+</main>
+<script>
+const data = /*DATA*/;
+const el = id => document.getElementById(id);
+const put = (parent, tag, text) => {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  parent.append(node);
+  return node;
+};
+el('label').textContent = 'Synology Toolbox · Private review · ' + data.run;
+el('scope').textContent = data.root + ' · ' + data.media.toLocaleString() + ' media files · ' + data.only;
+el('apply').textContent = 'python3 scripts/photo_cleanup.py apply ' + data.run;
+el('undo').textContent = 'python3 scripts/photo_cleanup.py rollback ' + data.run;
+const groups = ['All groups','Pending','Verified','Held','Interrupted','Restored'];
+const category = r => ['applying','rolling back'].includes(r.state) ? 'Interrupted' :
+  r.state[0].toUpperCase() + r.state.slice(1);
+let active = groups[0], start = 0;
+const size = 50;
+for (const name of groups) {
+  const button = put(el('tabs'),'button',name);
+  put(button,'strong',data.rows.filter(r => name === groups[0] || category(r) === name).length.toLocaleString());
+  button.onclick = () => { active = name; reset(); };
+}
+function draw() {
+  [...el('tabs').children].forEach((b,i) => b.setAttribute('aria-pressed', groups[i] === active));
+  const q = el('query').value.toLowerCase();
+  const rows = data.rows.filter(r => (active === groups[0] || category(r) === active) &&
+    (!el('kind').value || r.kind === el('kind').value) &&
+    (!q || [r.reason,...r.files.flatMap(f => [f.src,f.dst])].some(s => s.toLowerCase().includes(q))));
+  el('rows').replaceChildren();
+  for (const row of rows.slice(start,start+size)) {
+    const item = put(el('rows'),'article','');
+    item.dataset.state = row.state;
+    put(item,'b',row.kind + ' · ' + category(row) + (row.reason ? ' · ' + row.reason : ''));
+    for (const f of row.files) {
+      const line = put(item,'div','');
+      line.className = 'path';
+      put(line,'span',f.src);
+      put(line,'span',row.reason || f.src === f.dst ? '' : '→');
+      put(line,'span',row.reason || f.src === f.dst ? 'Unchanged' : f.dst);
+    }
+  }
+  el('range').textContent = rows.length ? (start+1)+'–'+Math.min(start+size,rows.length)+' of '+rows.length : 'No matching groups';
+  el('prev').disabled = !start;
+  el('next').disabled = start+size >= rows.length;
+}
+function reset() { start = 0; draw(); }
+el('prev').onclick = () => { start -= size; draw(); window.scrollTo(0,0); };
+el('next').onclick = () => { start += size; draw(); window.scrollTo(0,0); };
+el('query').oninput = el('kind').onchange = reset;
+draw();
+</script></html>
